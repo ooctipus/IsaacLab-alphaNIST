@@ -197,10 +197,18 @@ FRANKA_PANDA_PHYSX_CFG = ArticulationCfg(
 )
 
 
+def franka_newton_usd_path():
+    """Newton Franka USD; ``presets=fmb_d405_wrist`` adds the real robot's D405 wrist mount."""
+    return preset(
+        default=str(Path(__file__).parent / "assets/FrankaEmika/franka_panda_alphanist.usda"),
+        fmb_d405_wrist=str(Path(__file__).parent / "assets/FrankaEmika/franka_panda_alphanist_fmb_d405.usda"),
+    )
+
+
 FRANKA_PANDA_NEWTON_CFG = ArticulationCfg(
     prim_path="{ENV_REGEX_NS}/Robot",
     spawn=sim_utils.UsdFileCfg(
-        usd_path=str(Path(__file__).parent / "assets/FrankaEmika/franka_panda_alphanist.usda"),
+        usd_path=franka_newton_usd_path(),
         activate_contact_sensors=True,
         # Newton/MuJoCo: leave gravity ON and compensate it per-body via mjc:gravcomp,
         # instead of PhysX's disable_gravity hack. gravcomp=1.0 = full compensation.

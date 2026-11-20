@@ -39,6 +39,13 @@ def _variant_spawner(configs: tuple[RigidObjectCfg, ...]) -> sim_utils.MultiAsse
     )
 
 
+def _newton_robot_cfg() -> ArticulationCfg:
+    """Newton Franka, keeping the robot USD preset open."""
+    cfg = resolve_presets(RobotArticulationCfg(), selected=("newton_mjwarp",))
+    cfg.spawn.usd_path = assets.franka_newton_usd_path()
+    return cfg
+
+
 @configclass
 class FactoryVariantSceneCfg(InteractiveSceneCfg):
     """One scene layout shared by every assembly variant."""
@@ -50,7 +57,7 @@ class FactoryVariantSceneCfg(InteractiveSceneCfg):
     ground = assets.GROUND_CFG
     table = assets.TABLE_CFG
     nistboard = assets.NISTBOARD_CFG
-    robot: ArticulationCfg = resolve_presets(RobotArticulationCfg(), selected=("newton_mjwarp",))  # type: ignore
+    robot: ArticulationCfg = _newton_robot_cfg()
     fixed_asset = RigidObjectCfg(
         prim_path="{ENV_REGEX_NS}/FixedAsset",
         spawn=_variant_spawner(tuple(variant.fixed_asset for variant in ASSEMBLY_VARIANTS)),

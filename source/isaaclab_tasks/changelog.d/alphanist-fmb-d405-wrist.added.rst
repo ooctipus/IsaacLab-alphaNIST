@@ -1,0 +1,1 @@
+* Added the ``fmb_d405_wrist`` Newton Franka preset with the FMB RealSense D405 wrist mount: Hand mass properties for the mount and two cameras, a 1.6 mm flange-to-Hand plate, render meshes and two inflated camera-arm collision boxes.
