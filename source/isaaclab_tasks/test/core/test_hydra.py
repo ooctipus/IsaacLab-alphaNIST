@@ -598,6 +598,19 @@ def test_collect_nested_presetcfg():
     assert isinstance(presets["scene.camera"]["large"], CameraLargeCfg)
 
 
+def test_bind_typed_dependencies_without_consuming_outer_choices():
+    """Robot bindings reach inactive branches and survive a later renderer/training preset selection."""
+    original = NestedPresetEnvCfg()
+    camera = CameraLargeCfg(width=333)
+    cfg = resolve_presets(deepcopy(original), bindings={CameraPresetCfg: camera})
+    assert isinstance(cfg.scene, PresetCfg)
+    selected = resolve_presets(cfg, selected=("with_camera",))
+    assert selected.scene.camera.width == 333
+    selected.scene.camera.width = 444
+    assert camera.width == 333
+    assert isinstance(original.scene.with_camera.camera, CameraPresetCfg)
+
+
 def test_nested_presetcfg_pruned_when_parent_has_none():
     """When scene auto-defaults to default (camera=None), nested camera preset is pruned."""
     env_cfg, _ = _apply(NestedPresetEnvCfg())

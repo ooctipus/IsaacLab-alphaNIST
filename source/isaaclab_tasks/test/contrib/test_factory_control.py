@@ -86,6 +86,97 @@ def _make_action(control_hz: float):
     return instantiate(cfg, env)
 
 
+@pytest.mark.parametrize("flexible", [False, True])
+def test_flexiv_reset_grasp_matches_imported_pad_geometry_and_has_arm_colliders(flexible: bool) -> None:
+    """Check the production grasp reset against native FK and measured GN01 pad faces."""
+    import newton
+
+    from isaaclab.managers import SceneEntityCfg
+
+    from isaaclab_tasks.contrib.nist.assembly_keypoints import GN01
+    from isaaclab_tasks.contrib.nist.assembly_variants import ASSEMBLY_VARIANTS
+    from isaaclab_tasks.contrib.nist.mdp.events import grasp_held_asset
+    from isaaclab_tasks.contrib.nist.robots.flexiv_nov19_calibrated_cfg import FLEXIV_RIZON4S_CALIBRATED_CFG
+
+    from scripts.sysid.replay_flexiv_calibrated import Replay
+
+    model = Replay(FLEXIV_RIZON4S_CALIBRATED_CFG, "cpu").model
+    flags, bodies = model.shape_flags.numpy(), model.shape_body.numpy()
+    for name in ["base_link", *(f"link{i}" for i in range(1, 8))]:
+        body = model.body_label.index(f"/Rizon4s/{name}")
+        assert np.any(flags[bodies == body] & int(newton.ShapeFlags.COLLIDE_SHAPES)), name
+
+    gripper_names = [
+        "finger_joint",
+        "left_outer_finger_joint",
+        "left_inner_knuckle_joint",
+        "right_inner_knuckle_joint",
+        "right_outer_knuckle_joint",
+        "right_outer_finger_joint",
+    ]
+    joints = [
+        next(i for i, label in enumerate(model.joint_label) if label.rsplit("/", 1)[-1] == name)
+        for name in gripper_names
+    ]
+    q_starts = model.joint_q_start.numpy()[joints]
+    diameters = torch.tensor([variant.held_grasp_diameter for variant in ASSEMBLY_VARIANTS])
+    result = torch.empty((len(diameters), 6))
+    robot = SimpleNamespace(
+        data=SimpleNamespace(
+            joint_pos=wp.zeros((len(diameters), 6), dtype=wp.float32, device="cpu"),
+            joint_pos_limits=wp.array(
+                np.tile([[-0.155, 0.7854]], (len(diameters), 6, 1)), dtype=wp.float32, device="cpu"
+            ),
+        ),
+        write_joint_position_to_sim=lambda positions, *_: result.copy_(positions),
+    )
+    env = SimpleNamespace(device="cpu", scene={"robot": robot})
+    torch.manual_seed(35)
+    openings = diameters * 1.05
+    if flexible:
+        openings = openings + (0.1 - openings) * torch.rand(len(diameters))
+    torch.manual_seed(35)
+    grasp_held_asset(
+        env,
+        torch.arange(len(diameters)),
+        SceneEntityCfg("robot", joint_ids=list(range(6))),
+        diameters,
+        flexible_angle=flexible,
+        gripper_kinematics=GN01.joint_kinematics,
+    )
+
+    flange = model.body_label.index("/Rizon4s/flange")
+    pads = [
+        next(i for i, label in enumerate(model.body_label) if label.endswith(f"/{side}_finger_tip"))
+        for side in ("left", "right")
+    ]
+    state = model.state()
+    for opening, angles in zip(openings.numpy(), result.numpy(), strict=True):
+        q = model.joint_q.numpy()
+        q[q_starts] = angles
+        model.joint_q.assign(q)
+        newton.eval_fk(model, model.joint_q, model.joint_qd, state)
+        poses = state.body_q.numpy()
+        inverse = wp.transform_inverse(wp.transform(*poses[flange]))
+        local = [wp.transform_multiply(inverse, wp.transform(*poses[index])) for index in pads]
+        # Inner pad face and tip extent measured from the packaged mesh, independently of the jaw formula.
+        inner = np.asarray([wp.transform_point(pose, wp.vec3(0.0, 0.0135, 0.032)) for pose in local])
+        np.testing.assert_allclose(abs(inner[0, 1] - inner[1, 1]), opening, atol=4e-5)
+        np.testing.assert_allclose(inner.mean(axis=0)[:2], GN01.gripper_center_grasp_point.pos[:2], atol=5e-6)
+        tips = np.asarray([wp.transform_point(pose, wp.vec3(0.0, 0.0135, 0.036)) for pose in local])
+        depth = tips[:, 2] - GN01.gripper_center_grasp_point.pos[2]
+        if not flexible:
+            assert np.all((depth > 0.0) & (depth < 0.007)), depth
+        parents, coefficients = model.joint_mimic_joint.numpy(), model.joint_mimic_coeffs.numpy()
+        for joint in joints[1:]:
+            parent = parents[joint]
+            np.testing.assert_allclose(
+                q[model.joint_q_start.numpy()[joint]],
+                coefficients[joint, 0] + coefficients[joint, 1] * q[model.joint_q_start.numpy()[parent]],
+                atol=1e-7,
+            )
+
+
 @pytest.mark.parametrize("boolean_commands", [False, True])
 def test_gripper_holds_commands_and_resets_individual_environments(boolean_commands: bool) -> None:
     """A reset accepts immediately without advancing the other environment's decision time."""

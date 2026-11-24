@@ -19,11 +19,13 @@ from isaaclab.envs.mdp.actions.actions_cfg import DifferentialInverseKinematicsA
 from isaaclab.managers import EventTermCfg, ManagerTermBase, SceneEntityCfg
 from isaaclab.utils import math as math_utils
 
+from ..assembly_keypoints import ParallelGripperKinematicsCfg
 from ..assembly_profile import UniformPoseNoise
 from ..assembly_profile_cfg import UniformPoseNoiseCfg
 from ..assembly_variants import ASSEMBLY_VARIANT_NAMES
 from ..utils import reset_state
 from .assembly_variants import assembly_variant_context
+from .events import grasp_held_asset
 
 if TYPE_CHECKING:
     from isaaclab.assets import Articulation, RigidObject
@@ -289,19 +291,16 @@ def grasp_variant_held_asset(
     robot_cfg: SceneEntityCfg,
     flexible_angle: bool = True,
     variant_context: str = "assembly_variants",
+    gripper_kinematics: ParallelGripperKinematicsCfg | None = None,
 ) -> None:
-    robot: Articulation = env.scene[robot_cfg.name]
-    joint_pos = wp.to_torch(robot.data.joint_pos)[:, robot_cfg.joint_ids][env_ids].clone()
-    min_angle = assembly_variant_context(env, variant_context).grasp_diameter(env_ids) / 2 * 1.05
-    if flexible_angle:
-        max_angle = wp.to_torch(robot.data.joint_pos_limits)[0, robot_cfg.joint_ids[0], 1]
-        joint_pos[:] = (torch.rand((len(env_ids),), device=env.device) * (max_angle - min_angle) + min_angle).unsqueeze(
-            1
-        )
-    else:
-        joint_pos[:] = min_angle.unsqueeze(1)
-
-    robot.write_joint_position_to_sim(joint_pos, robot_cfg.joint_ids, env_ids)  # type: ignore
+    grasp_held_asset(
+        env,
+        env_ids,
+        robot_cfg,
+        assembly_variant_context(env, variant_context).grasp_diameter(env_ids),
+        flexible_angle=flexible_angle,
+        gripper_kinematics=gripper_kinematics,
+    )
 
 
 class reset_variant_end_effector_around_asset(ManagerTermBase):
@@ -405,12 +404,17 @@ class reset_variant_end_effector_around_asset(ManagerTermBase):
             # plane. Reading the frame's own yaw instead only agrees with that while the part
             # stands upright: once it is lying down the euler split puts the tilt in roll or pitch
             # depending on which way it fell, the yaw comes out zero either way, and the gripper
-            # ends up closing along the part as often as across it. A part still standing on end
-            # projects to nothing, leaving the yaw free, which is what it should be.
+            # ends up closing along the part as often as across it.
             long_axis_b = math_utils.quat_apply(
                 grasp_reference_quat_b, torch.tensor([0.0, 0.0, 1.0], device=env.device).expand(len(env_ids), 3)
             )
-            yaw = torch.atan2(long_axis_b[:, 1], long_axis_b[:, 0])
+            # Near upright, the projected long axis is numerical tilt noise. Preserve the
+            # authored grasp's x heading so keyed/wide parts still present their narrow side.
+            grasp_x_b = math_utils.quat_apply(
+                grasp_reference_quat_b, torch.tensor([1.0, 0.0, 0.0], device=env.device).expand(len(env_ids), 3)
+            )
+            heading = torch.where((long_axis_b[:, 2].abs() > 0.99)[:, None], grasp_x_b, long_axis_b)
+            yaw = torch.atan2(heading[:, 1], heading[:, 0])
             zero = torch.zeros_like(yaw)
             grasp_reference_quat_w = math_utils.quat_mul(
                 robot_root_quat_w, math_utils.quat_from_euler_xyz(zero, zero, yaw)

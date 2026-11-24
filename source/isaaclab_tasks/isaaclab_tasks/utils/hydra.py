@@ -32,6 +32,7 @@ import enum
 import sys
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import is_dataclass
 from types import SimpleNamespace
 from typing import ClassVar
@@ -381,6 +382,7 @@ def _resolve_active_presets(
     consumed_explicit: set[str] | None = None,
     selectors: Mapping[Callable[[object], bool], str | Sequence[str]] | None = None,
     consumed_selectors: set[Callable] | None = None,
+    bindings: Mapping[type[PresetCfg], object] | None = None,
 ):
     """Resolve presets by walking only the currently active tree.
 
@@ -391,8 +393,16 @@ def _resolve_active_presets(
     consumed_selectors = consumed_selectors if consumed_selectors is not None else set()
 
     def resolve(value, path):
+        if bindings is not None and type(value) in bindings:
+            return deepcopy(bindings[type(value)])
+        if bindings is not None and isinstance(value, PresetCfg):
+            # Alternatives belong to the preset class, so rebinding an instance's
+            # child alone would be discarded when the outer preset is selected.
+            bound = preset(**{name: resolve(deepcopy(child), path) for name, child in _preset_fields(value).items()})
+            bound._aliases = value._aliases.copy()
+            return bound
         seen = set()
-        while isinstance(value, PresetCfg):
+        while isinstance(value, PresetCfg) and bindings is None:
             if id(value) in seen:
                 raise ValueError(
                     f"Cyclic PresetCfg chain detected at '{path}': {type(value).__name__} was already visited."
@@ -431,6 +441,7 @@ def resolve_presets(
     selected=(),
     *,
     overrides: dict[str, str | Sequence[str]] | None = None,
+    bindings: Mapping[type[PresetCfg], object] | None = None,
 ):
     """Replace every :class:`PresetCfg` in the tree with the best alternative.
 
@@ -446,12 +457,14 @@ def resolve_presets(
         selected: Set of preset names chosen by the user (e.g. from CLI
             ``presets=peg_insert_4mm,eval``).
         overrides: Path-specific choices. A list of names selects a list of configurations.
+        bindings: Bind preset classes to explicit values without resolving other preset groups. This lets a
+            composition root supply robot dependencies while preserving CLI physics and training choices.
 
     Returns:
         The resolved ``cfg`` (possibly a different object if the root itself
         was a PresetCfg).
     """
-    return _resolve_active_presets(cfg, selected, explicit=overrides)
+    return _resolve_active_presets(cfg, selected, explicit=overrides, bindings=bindings)
 
 
 # ============================================================================

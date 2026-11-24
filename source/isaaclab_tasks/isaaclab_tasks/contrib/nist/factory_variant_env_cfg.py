@@ -24,7 +24,7 @@ from .factory_env_cfg import (
     FactoryRewardsCfg,
     FactoryTerminationsCfg,
 )
-from .factory_presets import EndEffectorBodyCfg, GripperGraspOffsetCfg
+from .factory_presets import EndEffectorBodyCfg, GripperBodyNamesCfg, GripperGraspOffsetCfg, RobotPointCloudBodyNamesCfg
 from .factory_variant_scene_cfg import FactoryVariantSceneCfg
 from .utils import SamplerCfg, UniformSamplingStrategyCfg
 from .variant_reset_env_cfg import VARIANT_ACCUMULATOR_RESET
@@ -63,7 +63,7 @@ class FactoryVariantObservationsCfg:
             params={
                 "fixed_asset_cfg": SceneEntityCfg("fixed_asset"),
                 "held_asset_cfg": SceneEntityCfg("held_asset"),
-                "robot_asset_cfg": SceneEntityCfg("robot"),
+                "robot_asset_cfg": SceneEntityCfg("robot", body_names=RobotPointCloudBodyNamesCfg()),
                 "fixed_num_points": 256,
                 "held_num_points": 256,
                 "robot_num_points": 256,
@@ -104,7 +104,7 @@ class FactoryVariantEventCfg:
             "dynamic_friction_range": (0.3, 0.5),
             "restitution_range": (0.0, 0.0),
             "num_buckets": 64,
-            "asset_cfg": SceneEntityCfg("robot", body_names="panda_(left|right)finger"),
+            "asset_cfg": SceneEntityCfg("robot", body_names=GripperBodyNamesCfg()),
         },
     )
     board_material = EventTerm(

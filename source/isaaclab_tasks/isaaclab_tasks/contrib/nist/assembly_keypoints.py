@@ -636,6 +636,33 @@ class RJ45SocketKeyPointsCfg:
 
 
 @configclass
+class ParallelGripperKinematicsCfg:
+    """Map full jaw width to joints: sliders, or symmetric links with width = 2*(offset + L*sin(q))."""
+
+    link_length: float = 0.0
+    half_width_offset: float = 0.0
+    joint_multipliers: tuple[float, ...] = (1.0, 1.0)
+
+
+@configclass
+class Gn01KeyPointsCfg:
+    """GN01 grasp patch in the Flexiv flange frame; closing axis is grasp-frame Y.
+
+    Match Panda's shallow grasp, about 5 mm inside the fingertips at the
+    jaw openings used to hold these parts. A pad-center frame would drive
+    the long fingertips into the board during seated assembly resets.
+    Link length and offset are measured from the packaged linkage and inner pad faces.
+    """
+
+    gripper_center_grasp_point: Offset = Offset(pos=(-0.000477, 0.0, 0.195), quat=(0.0, -1.0, 0.0, 0.0))
+    joint_kinematics: ParallelGripperKinematicsCfg = ParallelGripperKinematicsCfg(
+        link_length=0.058,
+        half_width_offset=0.009,
+        joint_multipliers=(1.0, -1.0, 1.0, 1.0, 1.0, -1.0),
+    )
+
+
+@configclass
 class PandaHandKeyPointsCfg:
     """Grasp keypoints on the Franka Panda hand, relative to the ``panda_hand`` link.
 
@@ -703,4 +730,5 @@ RJ45_PLUG = RJ45PlugKeyPointsCfg()
 RJ45_SOCKET = RJ45SocketKeyPointsCfg()
 
 PANDA_HAND = PandaHandKeyPointsCfg()
+GN01 = Gn01KeyPointsCfg()
 ROBOT = RobotRootKeyPointsCfg()

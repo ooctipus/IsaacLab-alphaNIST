@@ -26,6 +26,7 @@ from .factory_presets import (
     FixedAssetTipCfg,
     GripperGraspOffsetCfg,
     GripperJointNamesCfg,
+    GripperKinematicsCfg,
     HeldAssetAlignOffsetCfg,
     HeldAssetGraspDiameterCfg,
     HeldAssetGraspMiddleCfg,
@@ -33,6 +34,7 @@ from .factory_presets import (
     HeldAssetObstaclesCfg,
     IKJointNamesCfg,
     ResetAssetsCfg,
+    RobotCollisionBodyNamesCfg,
     RobotObstaclesCfg,
 )
 
@@ -92,7 +94,8 @@ START_RANDOM = EventTerm(
                 func=mdp.grasp_held_asset,
                 mode="reset",
                 params={
-                    "robot_cfg": SceneEntityCfg("robot", joint_names=GripperJointNamesCfg()),
+                    "robot_cfg": SceneEntityCfg("robot", joint_names=GripperJointNamesCfg(), preserve_order=True),
+                    "gripper_kinematics": GripperKinematicsCfg(),
                     "held_asset_diameter": HeldAssetGraspDiameterCfg(),
                 },
             ),
@@ -156,7 +159,8 @@ START_ASSEMBLED = EventTerm(
                 func=mdp.grasp_held_asset,
                 mode="reset",
                 params={
-                    "robot_cfg": SceneEntityCfg("robot", joint_names=GripperJointNamesCfg()),
+                    "robot_cfg": SceneEntityCfg("robot", joint_names=GripperJointNamesCfg(), preserve_order=True),
+                    "gripper_kinematics": GripperKinematicsCfg(),
                     "held_asset_diameter": HeldAssetGraspDiameterCfg(),
                 },
             ),
@@ -232,7 +236,8 @@ start_near_grasped = EventTerm(
                 func=mdp.grasp_held_asset,
                 mode="reset",
                 params={
-                    "robot_cfg": SceneEntityCfg("robot", joint_names=GripperJointNamesCfg()),
+                    "robot_cfg": SceneEntityCfg("robot", joint_names=GripperJointNamesCfg(), preserve_order=True),
+                    "gripper_kinematics": GripperKinematicsCfg(),
                     "held_asset_diameter": HeldAssetGraspDiameterCfg(),
                     "flexible_angle": True,
                 },
@@ -354,7 +359,7 @@ ACCUMULATOR_RESET = EventTerm(
                 num_points=1024,
                 max_dist=0.5,
                 min_dist=-0.002,
-                asset_cfg=SceneEntityCfg("robot", body_names="panda_link[2-7]|panda_hand|panda_(left|right)finger"),
+                asset_cfg=SceneEntityCfg("robot", body_names=RobotCollisionBodyNamesCfg()),
                 obstacle_cfgs=RobotObstaclesCfg(),
             ),
             "object_in_bound": ManagerTermBaseCfg(

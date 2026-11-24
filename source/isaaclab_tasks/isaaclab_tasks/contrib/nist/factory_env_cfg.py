@@ -28,6 +28,7 @@ from .factory_presets import (
     FixedAssetTipCfg,
     GripperGraspOffsetCfg,
     HeldAssetAlignOffsetCfg,
+    IKJointNamesCfg,
     JointEffortNamesCfg,
 )
 from .factory_scenes_cfg import FactorySceneCfg
@@ -151,7 +152,7 @@ JOINT_CONTROL_DIAGNOSTICS_EVENT = preset(
         mode="interval",
         interval_range_s=(1.0, 1.0),
         is_global_time=True,
-        params={"asset_cfg": SceneEntityCfg("robot", joint_names="panda_joint[1-7]")},
+        params={"asset_cfg": SceneEntityCfg("robot", joint_names=IKJointNamesCfg())},
     ),
 )
 
@@ -219,7 +220,7 @@ class FactoryTerminationsCfg:
 
     abnormal = DoneTerm(
         func=mdp.joint_vel_out_of_limit,
-        params={"asset_cfg": SceneEntityCfg("robot", joint_names="panda_joint[1-7]")},
+        params={"asset_cfg": SceneEntityCfg("robot", joint_names=IKJointNamesCfg())},
     )
 
     success = DoneTerm(func=mdp.success_termination)

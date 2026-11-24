@@ -57,6 +57,7 @@ from isaaclab_tasks.contrib.nist.utils import reset_state
 from isaaclab_tasks.contrib.nist.utils.event_combinators import ChainedResetTerms
 from isaaclab_tasks.contrib.nist.utils.pose_offset import Offset
 from isaaclab_tasks.contrib.nist.utils.sampling import SamplerCfg, UniformSamplingStrategyCfg
+from isaaclab_tasks.contrib.nist.utils.sdf import query_collider_sdf
 from isaaclab_tasks.contrib.nist.utils.variant_event_combinators import (
     PreparedTermChoice,
     variant_reset_accumulator,
@@ -534,7 +535,9 @@ def test_pose_observation_uses_static_assembly_symmetry_and_directed_body_frames
 
 def test_policy_observes_scene_geometry_and_symmetric_mating_pose() -> None:
     """Combine scene geometry with one symmetry-aware mating-frame observation."""
-    observations = FactoryVariantObservationsCfg()
+    from isaaclab_tasks.utils import resolve_presets
+
+    observations = resolve_presets(FactoryVariantObservationsCfg())
     policy = observations.policy
     perception = observations.perception
 
@@ -739,6 +742,83 @@ def test_scene_point_cloud_selects_live_variants_and_tracks_robot_links() -> Non
         ]
     )
     torch.testing.assert_close(wp.to_torch(output), expected)
+
+
+def test_upright_pick_heading_preserves_authored_yaw_instead_of_tilt_noise() -> None:
+    """Near-vertical keyed parts retain their narrow-side grasp; lying parts follow the long axis."""
+    yaw = torch.full((3,), 0.7)
+    rotations = math_utils.quat_from_euler_xyz(
+        torch.tensor([0.03, -0.03, 0.0]), torch.tensor([0.0, 0.0, np.pi / 2]), yaw
+    )
+    commands = []
+    term = object.__new__(factory_events.reset_variant_end_effector_around_asset)
+    term.solver = SimpleNamespace(
+        _compute_frame_pose=lambda: (torch.zeros(3, 3), torch.tensor([[0.0, 0.0, 0.0, 1.0]]).repeat(3, 1)),
+        process_actions=commands.append,
+    )
+    term.variants = SimpleNamespace(apply=lambda *_: (torch.zeros(3, 3), rotations))
+    term.fixed_asset_offset, term.fixed_asset = "held_grasp_middle", None
+    term.robot_ik_body_offset = Offset()
+    term.ranges = torch.zeros(6, 2)
+    term.joint_ids, term.is_physx, term.is_valid = [0], False, torch.ones(3, dtype=torch.bool)
+    term.robot = SimpleNamespace(
+        data=SimpleNamespace(
+            root_link_pos_w=wp.zeros(3, dtype=wp.vec3, device="cpu"),
+            root_link_quat_w=wp.array([[0.0, 0.0, 0.0, 1.0]] * 3, dtype=wp.quat, device="cpu"),
+            joint_pos_limits=wp.zeros((3, 1, 2), dtype=float, device="cpu"),
+        )
+    )
+    term(
+        SimpleNamespace(device="cpu"),
+        torch.arange(3),
+        SceneEntityCfg("held_asset"),
+        "held_grasp_middle",
+        {},
+        SceneEntityCfg("robot"),
+        Offset(),
+        upright_gripper=True,
+        ik_iterations=(0, 0),
+    )
+    expected = math_utils.quat_from_euler_xyz(torch.zeros(3), torch.zeros(3), yaw)
+    torch.testing.assert_close(commands[0][:, 3:], expected, atol=1e-6, rtol=0)
+
+
+@wp.kernel
+def _query_scaled_collider(
+    mesh: wp.uint64,
+    root: wp.mat33,
+    collider: factory_collision_analyzer.ColliderTransform,
+    points: wp.array(dtype=wp.vec3),
+    distances: wp.array(dtype=float),
+):
+    distances[wp.tid()] = query_collider_sdf(
+        points[wp.tid()], wp.vec3(0.0), root, wp.inverse(root), collider, mesh, 0.05, True
+    )
+
+
+@pytest.mark.parametrize("scale", [(0.001, 0.001, 0.001), (0.001, 0.002, 0.003)])
+def test_collision_distance_uses_world_search_radius_for_scaled_meshes(scale) -> None:
+    """A point embedded in a millimetre-authored collider must not be reported clear."""
+    import trimesh
+
+    mesh = trimesh.creation.box(extents=(20.0, 20.0, 20.0))
+    geometry = wp.Mesh(
+        points=wp.array(mesh.vertices, dtype=wp.vec3, device="cpu"),
+        indices=wp.array(mesh.faces.flatten(), dtype=wp.int32, device="cpu"),
+    )
+    collider = factory_collision_analyzer.ColliderTransform()
+    # Split scale and rotation across the root and child, as articulated USD colliders do.
+    collider.mat = wp.quat_to_matrix(wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), np.pi / 2))
+    collider.mat_inv = wp.transpose(collider.mat)
+    root = wp.mat33(*np.diag(scale).astype(np.float32).flatten())
+    points = wp.array([[0.0, 8.0 * scale[1], 0.0], [20.0, 0.0, 0.0]], dtype=wp.vec3, device="cpu")
+    distances = wp.empty(2, dtype=float, device="cpu")
+    wp.launch(
+        _query_scaled_collider, 2, inputs=[geometry.id, root, collider, points], outputs=[distances], device="cpu"
+    )
+    actual = distances.numpy()
+    assert actual[0] == pytest.approx(-2.0 * scale[1], abs=1e-6)
+    assert actual[1] == pytest.approx(0.05)
 
 
 def test_articulation_mesh_queries_resolve_clone_sources(monkeypatch) -> None:
@@ -1255,6 +1335,12 @@ def test_training_composition_keeps_state_and_backend_independent_of_vision():
     assert isinstance(franka_s002_calibrated_cfg.FRANKA_CALIBRATED_ACTUATORS_CFG["panda_arm"], ActuatorBaseCfg)
     task_root = Path(nist.__file__).parent
     robot_root = task_root / "robots"
+    assert (task_root / "config/flexiv_factory_cfg.py").is_file()
+    # Shared MDP owns reset/observation/reward behavior; embodiment imports stay at the composition root.
+    for filename in ("events.py", "variant_events.py", "observations.py", "rewards.py", "terminations.py"):
+        for node in ast.walk(ast.parse((task_root / "mdp" / filename).read_text())):
+            if isinstance(node, ast.ImportFrom):
+                assert "flexiv" not in (node.module or "").lower()
     assert isinstance(flexiv_nominal_cfg.FLEXIV_RIZON4S_GN01_CFG, ArticulationCfg)
     assert isinstance(flexiv_nov19_calibrated_cfg.FLEXIV_RIZON4S_CALIBRATED_CFG, ArticulationCfg)
     assert isinstance(flexiv_nov19_calibrated_cfg.FLEXIV_CALIBRATED_ACTUATORS_CFG["arm"], ActuatorBaseCfg)
@@ -1305,6 +1391,7 @@ def test_training_composition_keeps_state_and_backend_independent_of_vision():
     assert not (task_root.parents[4] / "scripts/sysid/franka_s002_calibrated.json").exists()
     assert franka_factory_cfg.RobotActionsCfg.__module__ == franka_factory_cfg.__name__
     assert not hasattr(factory_presets, "RobotActionsCfg")
+    assert "panda_" not in (task_root / "factory_presets.py").read_text()
     assert not hasattr(franka_factory_cfg, "FrankaRateLimitedActionsCfg")
     # Controller-aware recipes have an explicit owner; extend the existing test suites.
     assert (task_root / "factory_controller_aware_env_cfg.py").is_file()

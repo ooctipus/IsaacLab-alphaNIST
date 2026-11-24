@@ -85,6 +85,49 @@ def test_controller_aware_recipe_keeps_physics_and_default_gaussian_policy() -> 
     assert runner.to_dict() == base_runner.to_dict()
 
 
+@pytest.mark.parametrize("presets", ["", "rate_limited_gripper", "state_dependent_std", "joint_diagnostics"])
+def test_flexiv_binds_robot_without_changing_shared_factory_mdp(presets: str) -> None:
+    """Bind the robot at the composition root, including inactive reset/diagnostic choices."""
+    from isaaclab_tasks.contrib.nist.assembly_keypoints import GN01
+    from isaaclab_tasks.contrib.nist.config.flexiv_factory_cfg import FLEXIV_ARM_JOINT_NAMES
+
+    overrides = [f"presets={presets}"] if presets else []
+    franka, franka_runner = resolve_task_config(
+        "IsaacContrib-Factory-Variant-Franka", "rsl_rl_cfg_entry_point", overrides=overrides
+    )
+    flexiv, flexiv_runner = resolve_task_config(
+        "IsaacContrib-Factory-Variant-Flexiv", "rsl_rl_cfg_entry_point", overrides=overrides
+    )
+    assert flexiv.sim.to_dict() == franka.sim.to_dict()
+    assert flexiv.rewards.joint_effort.params["asset_cfg"].joint_names == "joint[1-6]"
+    rewards = flexiv.rewards.to_dict()
+    rewards["joint_effort"]["params"] = franka.rewards.joint_effort.to_dict()["params"]
+    assert rewards == franka.rewards.to_dict()
+    assert flexiv_runner.to_dict() == franka_runner.to_dict()
+    # Compare actuator units at the GN01's closed-jaw lever, rather than copying linear gains into rotary joints.
+    hand = franka.scene.robot.actuators["panda_hand"]
+    drive = flexiv.scene.robot.actuators["gripper_drive"]
+    lever = GN01.joint_kinematics.link_length
+    assert drive.joint_effort_limit / lever == pytest.approx(hand.joint_effort_limit)
+    assert drive.stiffness / lever**2 == pytest.approx(hand.stiffness)
+    assert drive.damping / lever**2 == pytest.approx(hand.damping)
+    fingers = franka.scene.robot.actuators["panda_finger2_passive"]
+    count = len(GN01.joint_kinematics.joint_multipliers)
+    assert drive.armature * count / lever**2 == pytest.approx(hand.armature + fingers.armature)
+    assert flexiv.actions.arm_action.joint_names == list(FLEXIV_ARM_JOINT_NAMES)
+    assert flexiv.observations.policy.end_effector_vel_lin_ang_b.params["target_asset_cfg"].body_names == "flange"
+    assert (
+        flexiv.observations.policy.end_effector_vel_lin_ang_b.params["target_asset_offset"]
+        == GN01.gripper_center_grasp_point
+    )
+    assert "panda" not in str(flexiv.events.to_dict())
+    assert "panda" not in str(flexiv.terminations.to_dict())
+    assert "panda" not in str(flexiv.observations.to_dict())
+    # A Flexiv config must not mutate the defaults used by a subsequently constructed Franka task.
+    again, _ = resolve_task_config("IsaacContrib-Factory-Variant-Franka", "rsl_rl_cfg_entry_point", overrides=overrides)
+    assert again.to_dict() == franka.to_dict()
+
+
 def test_command_observation_caps_arm_history_without_changing_requests() -> None:
     """The real managers retain requests/costs while observing capped commands and resetting one history."""
     cfg, _ = resolve_task_config("IsaacContrib-Factory-ControllerAware-Franka", None, overrides=[])

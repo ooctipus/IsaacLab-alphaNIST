@@ -6,13 +6,35 @@ commit `45b7a8173d0b8b7fa6587cbeb7c2ea0e3805dd28`. The original tool record
 calls the gripper **Flexiv-GN01**; its USD prim is `/Rizon4s/Grav_gripper`.
 All geometry is local. `rizon4s_gn01.usda` composes the right-side mimic chains
 as equivalent direct relations to the primary finger drive for Newton's importer.
-Geometry, masses, joint frames, collision shapes and gripper drives are preserved.
+It also moves the arm's collision APIs from instanceable transform containers
+onto their existing mesh children: Newton otherwise omits those arm colliders.
+Mesh vertices, masses, joint frames and gripper drives are preserved.
 
 Joint dynamics are declared beside the Franka models in
 `contrib/nist/robots/flexiv_nominal_cfg.py` and `flexiv_nov19_calibrated_cfg.py`.
 The USD does not duplicate the fitted coefficients. Loading this geometry alone
 does not activate the identified plant. Select the standard articulation config
 through [SysID replay](../../../../../../../scripts/sysid/README.md).
+
+`IsaacContrib-Factory-Variant-Flexiv` selects the nominal joint-PD training
+articulation, following the Franka task's controller convention. The shared
+reset chain uses the GN01's measured jaw linkage and a grasp frame 195 mm along
+the flange, centered between the pads, with its closing axis along local Y.
+All six gripper linkage joints are initialized consistently before collision
+acceptance. This training task does not activate the external SRL controller
+or the transferred dynamics fit.
+
+The GN01 training drive converts the Franka training hand's nominal linear
+PD settings into rotary joint units using the 58 mm jaw lever near closure:
+effort scales by length; stiffness, damping and reflected inertia by length
+squared. The two fingers' total reflected inertia is distributed across the
+six linked joints. This gives a 4.06 N·m effort limit, 1.1774 N·m/rad stiffness,
+0.5887 N·m·s/rad damping and about 0.000112 kg·m² armature per joint. The generic
+template's 200 N·m drive caused solver failures on close commands in this
+assembly. These nominal settings are not a hardware fit. MuJoCo does not
+enforce the requested joint velocity limit as a hard speed clamp. The
+calibrated SRL replay retains its source gripper drives and fitted arm
+coefficients.
 
 ## Native SRL exercise
 

@@ -117,12 +117,15 @@ def query_collider_sdf(
     world_pos = root_pos + root_mat * coll.pos
 
     q_local = to_local * (query_world - world_pos)
-    mp = wp.mesh_query_point(mesh_id, q_local, max_dist)
+    # The BVH uses authored mesh units (e.g. mm), while max_dist is in metres.
+    # The inverse's Frobenius norm bounds its largest stretch, including nonuniform scale/shear.
+    local_max_dist = max_dist * wp.sqrt(wp.ddot(to_local, to_local))
+    mp = wp.mesh_query_point(mesh_id, q_local, local_max_dist)
     if mp.result:
         if check_dist:
             closest = wp.mesh_eval_position(mesh_id, mp.face, mp.u, mp.v)
             dist_world = to_world * (q_local - closest)
-            signed_dist = wp.length(dist_world) * mp.sign
+            signed_dist = wp.min(wp.length(dist_world) * mp.sign, max_dist)
         else:
             signed_dist = mp.sign
         return signed_dist

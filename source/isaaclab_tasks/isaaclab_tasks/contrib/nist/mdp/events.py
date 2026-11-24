@@ -16,7 +16,7 @@ from isaaclab.envs.mdp.actions.actions_cfg import DifferentialInverseKinematicsA
 from isaaclab.managers import EventTermCfg, ManagerTermBase, SceneEntityCfg
 from isaaclab.utils import math as math_utils
 
-from ..assembly_keypoints import NIST_BOARD_CFG
+from ..assembly_keypoints import NIST_BOARD_CFG, ParallelGripperKinematicsCfg
 from ..assembly_profile import AssemblyProfile, UniformPoseNoise
 from ..assembly_profile_cfg import AssemblyProfileCfg, UniformPoseNoiseCfg
 from ..utils import reset_state
@@ -278,19 +278,28 @@ def grasp_held_asset(
     env: ManagerBasedRLEnv,
     env_ids: torch.Tensor,
     robot_cfg: SceneEntityCfg,
-    held_asset_diameter: float,
+    held_asset_diameter: float | torch.Tensor,
     flexible_angle: bool = True,
+    gripper_kinematics: ParallelGripperKinematicsCfg | None = None,
 ) -> None:
     robot: Articulation = env.scene[robot_cfg.name]
     joint_pos = wp.to_torch(robot.data.joint_pos)[:, robot_cfg.joint_ids][env_ids].clone()
-    min_angle = held_asset_diameter / 2 * 1.05
+    aperture = held_asset_diameter / 2 * 1.05
     if flexible_angle:
-        max_angle = wp.to_torch(robot.data.joint_pos_limits)[0, robot_cfg.joint_ids[0], 1]
-        joint_pos[:] = (torch.rand((len(env_ids),), device=env.device) * (max_angle - min_angle) + min_angle).unsqueeze(
-            1
+        maximum = wp.to_torch(robot.data.joint_pos_limits)[0, robot_cfg.joint_ids[0], 1]
+        if gripper_kinematics is not None and gripper_kinematics.link_length:
+            maximum = gripper_kinematics.half_width_offset + gripper_kinematics.link_length * maximum.sin()
+        # Sample physical opening uniformly for both sliding and linked jaws.
+        aperture = torch.rand((len(env_ids),), device=env.device) * (maximum - aperture) + aperture
+    if gripper_kinematics is not None and gripper_kinematics.link_length:
+        aperture = torch.as_tensor(aperture, dtype=joint_pos.dtype, device=env.device)
+        aperture = torch.asin(
+            ((aperture - gripper_kinematics.half_width_offset) / gripper_kinematics.link_length).clamp(-1.0, 1.0)
         )
-    else:
-        joint_pos[:] = min_angle
+    joint_pos[:] = aperture.unsqueeze(-1) if isinstance(aperture, torch.Tensor) else aperture
+
+    if gripper_kinematics is not None:
+        joint_pos.mul_(joint_pos.new_tensor(gripper_kinematics.joint_multipliers))
 
     robot.write_joint_position_to_sim(joint_pos, robot_cfg.joint_ids, env_ids)  # type: ignore
 

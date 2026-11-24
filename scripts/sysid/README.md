@@ -75,8 +75,9 @@ Flexiv follows the same ownership as Franka under `contrib/nist/robots/`:
 
 `replay_flexiv_calibrated.py` consumes these ordinary `ArticulationCfg` objects;
 it does not read fitted parameters from USD or a second replay-specific schema.
-The packaged geometry is under `contrib/nist/assets/Flexiv/`. Its small USD layer
-only composes the GN01 mimic relationships for the Newton importer.
+The packaged geometry is under `contrib/nist/assets/Flexiv/`. Its USD layer
+composes the GN01 mimic relationships and authors the arm collision APIs on the
+mesh prims consumed by Newton, rather than their transform containers.
 
 ```bash
 uv run python scripts/sysid/replay_flexiv_calibrated.py --model calibrated --headless --steps 100
@@ -91,8 +92,18 @@ the fit's provenance are documented in the asset's
 [README](../../source/isaaclab_tasks/isaaclab_tasks/contrib/nist/assets/Flexiv/README.md).
 
 The dynamics were identified on **063459** and transferred to **063867**;
-transfer accuracy remains unvalidated. No new Flexiv task is registered and
-existing training recipes keep their robot and controller. As with Franka's
-explicit replay model, `FlexivSrlActuatorCfg.class_type` is intentionally unset:
-training integration must supply the real controller lifecycle instead of
-silently substituting a PD actuator for SRL.
+transfer accuracy remains unvalidated. As with Franka's explicit replay model,
+`FlexivSrlActuatorCfg.class_type` is intentionally unset: using that identified
+plant in training requires the external controller lifecycle.
+
+The separate `IsaacContrib-Factory-Variant-Flexiv` training task uses
+`FLEXIV_RIZON4S_NEWTON_CFG`: implicit joint PD with gravity compensation, following
+the existing Franka training controller. It does not select the calibrated SRL
+plant. Its composition root is `contrib/nist/config/flexiv_factory_cfg.py`; GN01
+grasp geometry lives with the other robot keypoints in `assembly_keypoints.py`.
+The shared variant MDP, symmetry handling and seven reset categories are reused.
+
+```bash
+uv run isaaclab train --task IsaacContrib-Factory-Variant-Flexiv --rl_library rsl_rl
+uv run isaaclab train --task IsaacContrib-Factory-Variant-Flexiv --rl_library rsl_rl presets=rate_limited_gripper
+```
