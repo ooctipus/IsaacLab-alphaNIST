@@ -27,6 +27,17 @@ from . import agents
 from . import franka_factory_cfg as _franka_factory_cfg  # noqa: F401
 
 gym.register(
+    id="IsaacContrib-Reach-Franka-NIST",
+    entry_point="isaaclab_tasks.contrib.nist.reach_env_cfg:NistReachEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": "isaaclab_tasks.contrib.nist.reach_env_cfg:NistReachEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_reach_cfg:NistReachPPORunnerCfg",
+        "default_agent": "rsl_rl",
+    },
+)
+
+gym.register(
     id="IsaacContrib-Factory-Franka",
     entry_point="isaaclab.envs:ManagerBasedRLEnv",
     disable_env_checker=True,
