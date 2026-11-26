@@ -9,6 +9,7 @@ import copy
 import datetime
 import importlib.util
 import io
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,6 +27,7 @@ from isaaceye.learning.fusion import LanguageVisionFusion
 
 from isaaclab.managers import EventTermCfg, SceneEntityCfg
 from isaaclab.utils import instantiate
+from isaaclab.utils.buffers import CircularBuffer
 from isaaclab.utils.math import quat_apply
 
 from isaaclab_tasks.contrib.nist.assembly_variants import ASSEMBLY_VARIANT_NAMES, ASSEMBLY_VARIANTS
@@ -311,6 +313,28 @@ def _model(obs: TensorDict, **kwargs) -> VisualRecurrentModel:
         rnn_hidden_dim=16,
         **kwargs,
     )
+
+
+@pytest.mark.kitless
+def test_temporal_map_masks_reset_backfill_and_reads_valid_history() -> None:
+    from isaaclab_tasks.contrib.nist.mdp.controller_history import CONTROLLER_STEP_PERIOD
+
+    torch.manual_seed(17)
+    obs = _observations(2)
+    history = CircularBuffer(5, 2, "cpu")
+    for step in (CONTROLLER_STEP_PERIOD - 2, CONTROLLER_STEP_PERIOD - 1, 0):
+        if step == 0:
+            history.reset([0])
+        history.append(torch.cat((torch.randn(2, 5), torch.full((2, 1), float(step))), dim=1))
+    obs["controller_frames"] = history.buffer
+    model = _model(obs, fusion_mode="map_tokens", temporal_mode="projection").eval()
+    changed = obs.clone()
+    changed["controller_frames"][0, :-1, :-1] += 100
+    changed["controller_frames"][1, -2, :-1] += torch.arange(5)
+    with torch.no_grad():
+        original, perturbed = model(obs), model(changed)
+        torch.testing.assert_close(original[0], perturbed[0])
+        assert not torch.allclose(original[1], perturbed[1])
 
 
 def test_fusion_matches_fovi_when_language_is_masked() -> None:
@@ -1382,7 +1406,7 @@ def _observations_shared_decoder(num_envs=6, step=0):
     )
 
 
-def _algorithm_shared_decoder(num_envs=6, steps=2, initial=None, multi_gpu=None, **options):
+def _algorithm_shared_decoder(num_envs=6, steps=2, initial=None, multi_gpu=None, actor_overrides=None, **options):
     """Use the actual runner's construction path, with small networks for CPU checks."""
     torch.manual_seed(42)
     runner = FactorySharedDecoderPPORunnerCfg()
@@ -1395,6 +1419,8 @@ def _algorithm_shared_decoder(num_envs=6, steps=2, initial=None, multi_gpu=None,
         cfg.num_blocks = 0
         cfg.norm = False
     cfg = runner.to_dict()
+    if actor_overrides is not None:
+        cfg["actor"].update(actor_overrides)
     cfg["algorithm"].update(num_learning_epochs=1, num_mini_batches=1, schedule="fixed", **options)
     cfg["multi_gpu"] = multi_gpu
     obs = _observations_shared_decoder(num_envs) if initial is None else initial
@@ -1453,6 +1479,126 @@ def test_episode_routes_likelihoods_and_frozen_targets_survive_storage_shuffling
             torch.testing.assert_close(torch.stack(branch).flatten(0, 1)[matches][0], sample_branch)
             torch.testing.assert_close(torch.stack(targets).flatten(0, 1)[matches][0], target)
     assert not algorithm.storage.observations[STATE_LATENT_TARGET].requires_grad
+
+
+@pytest.mark.kitless
+def test_recurrent_depth_replays_actions_and_updates_after_mixed_branch_resets():
+    """Episode routing and hidden state must replay the generating policy likelihood."""
+
+    def observations(step=0):
+        obs = _observations_shared_decoder(6, step)
+        obs["proprio"] = torch.cat((obs["proprio"], torch.full((6, 8), step / 10)), dim=-1)
+        return obs
+
+    algorithm, obs = _algorithm_shared_decoder(
+        steps=4,
+        initial=observations(),
+        state_rollout_prob=1.0,
+        state_rollout_prob_final=0.1,
+        schedule_start=0,
+        schedule_end=1,
+        actor_overrides=dict(rnn_hidden_dim=16, fusion_mode="map_tokens", fusion_width=16, action_history_length=1),
+    )
+    _collect_recurrent_depth(algorithm, obs, observations)
+    with torch.no_grad():
+        batch = next(algorithm.storage.recurrent_mini_batch_generator(1, 1))
+        assert not batch.masks.all()
+        actor = algorithm.actor
+        actor(batch.observations, batch.masks, batch.hidden_states[0], stochastic_output=True)
+        torch.testing.assert_close(
+            actor.get_output_log_prob(batch.actions), batch.old_actions_log_prob.squeeze(-1), rtol=1e-5, atol=1e-5
+        )
+        old_gru = actor.recurrent.rnn.weight_hh_l0.clone()
+        old_queries = actor.visual_fusion.pooling.queries.clone()
+        old_state = next(actor.state_encoder.parameters()).clone()
+    losses = algorithm.update()
+    assert all(math.isfinite(value) for value in losses.values())
+    assert losses["state_rollout_fraction"] == pytest.approx(0.75)
+    assert not torch.equal(actor.recurrent.rnn.weight_hh_l0, old_gru)
+    assert not torch.equal(actor.visual_fusion.pooling.queries, old_queries)
+    assert not torch.equal(next(actor.state_encoder.parameters()), old_state)
+
+
+def _collect_recurrent_depth(algorithm, obs, observations):
+    with torch.inference_mode():
+        for step in range(4):
+            algorithm.act(obs)
+            algorithm.schedule_updates = 1
+            if step == 0:
+                torch.manual_seed(0)
+            dones = torch.zeros(6, dtype=torch.bool)
+            dones[:2] = step == 0
+            obs = observations(step + 1)
+            algorithm.process_env_step(obs, torch.arange(6).float() + step, dones, {})
+        algorithm.compute_returns(obs)
+
+
+@pytest.mark.kitless
+@pytest.mark.parametrize("sensor", ["rgb", "depth"])
+def test_auxiliary_losses_update_visual_features_without_policy_gradients(sensor):
+    """PPO can supervise perception with simulator labels, independently of the action path."""
+    from rsl_rl.models import MLPModel
+
+    from isaaclab_tasks.contrib.nist.config.agents.ppo import NistOraclePPO
+    from isaaclab_tasks.contrib.nist.config.agents.storage import RecurrentRolloutStorage
+
+    def observations(step):
+        obs = _observations(6) if sensor == "rgb" else _observations_shared_decoder(6, step)
+        obs["visual_targets"] = torch.tensor([[0.4, -0.2, 0.1, step]]).repeat(6, 1)
+        if sensor == "rgb":
+            obs["oracle"] = torch.zeros(6, 3)
+        return obs
+
+    obs = observations(0)
+    weights = {"object_position_loss_weight": 1.0, "task_index_loss_weight": 0.1}
+    options = dict(value_loss_coef=0, entropy_coef=0)
+    if sensor == "rgb":
+        actor = _model(obs, distribution_cfg={"class_name": "GaussianDistribution", "init_std": 0.3}, **weights)
+        critic = MLPModel(obs, {"critic": ["proprio"]}, "critic", 1, hidden_dims=[16])
+        storage = RecurrentRolloutStorage("rl", 6, 4, obs, [8], "cpu")
+        algorithm = NistOraclePPO(
+            actor,
+            critic,
+            storage,
+            device="cpu",
+            schedule="fixed",
+            num_mini_batches=1,
+            num_learning_epochs=1,
+            oracle_weight=0,
+            **options,
+        )
+        visual_encoder = actor.fusion
+    else:
+        algorithm, _ = _algorithm_shared_decoder(
+            steps=4, initial=obs, actor_overrides=weights, state_rollout_prob=1.0, alignment_coef=0.0, **options
+        )
+        actor = algorithm.actor
+        visual_encoder = actor.encoders
+
+    with torch.inference_mode():
+        clean_actions = actor(obs.exclude("visual_targets"))
+        actor.reset()
+        torch.testing.assert_close(actor(obs), clean_actions)
+        actor.reset()
+        for step in range(4):
+            algorithm.act(obs)
+            obs = observations(step + 1)
+            dones = torch.tensor([step == 0, step == 1, step == 2, False, False, False])
+            algorithm.process_env_step(obs, torch.zeros(6), dones, {})
+        algorithm.compute_returns(obs)
+    algorithm.storage.advantages = torch.zeros_like(algorithm.storage.advantages)
+    modules = (visual_encoder, actor.auxiliary_heads.position, actor.auxiliary_heads.task, actor.mlp)
+    before = [[param.detach().clone() for param in module.parameters()] for module in modules]
+    losses = algorithm.update()
+
+    assert losses["object_position"] > 0
+    assert losses["object_position_error_m"] > 0
+    assert losses["task_index"] > 0
+    assert 0 <= losses["task_index_accuracy"] <= 1
+    for original, module in zip(before[:-1], modules[:-1], strict=True):
+        assert any(not torch.equal(old, new) for old, new in zip(original, module.parameters(), strict=True))
+    for old, new in zip(before[-1], actor.mlp.parameters(), strict=True):
+        torch.testing.assert_close(old, new, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("timeout", [True, False])

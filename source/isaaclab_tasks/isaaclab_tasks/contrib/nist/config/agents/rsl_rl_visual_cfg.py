@@ -27,6 +27,9 @@ class VisualRecurrentModelCfg:
     fusion_heads: int = 4
     fusion_blocks: int = 2
     spatial_channels: int = 4
+    fusion_mode: str = "legacy"
+    fusion_queries: int = 8
+    temporal_mode: str = "legacy"
     rnn_type: str = "gru"
     rnn_hidden_dim: int = 256
     rnn_num_layers: int = 1
@@ -35,6 +38,8 @@ class VisualRecurrentModelCfg:
     obs_normalization: bool = True
     use_mixed_precision: bool = False
     distribution_cfg: RslRlMLPModelCfg.GaussianDistributionCfg | None = None
+    object_position_loss_weight: float = 0.0
+    task_index_loss_weight: float = 0.0
 
 
 @configclass
@@ -188,6 +193,16 @@ class SharedDecoderActorCfg:
     num_blocks: int = 2
     expansion_factor: int = 4
     activation: str = "swish"
+    rnn_hidden_dim: int = 0
+    fusion_mode: str = "legacy"
+    fusion_width: int = 256
+    fusion_heads: int = 4
+    fusion_blocks: int = 2
+    fusion_queries: int = 8
+    action_history_length: int = 5
+    temporal_mode: str = "legacy"
+    object_position_loss_weight: float = 0.0
+    task_index_loss_weight: float = 0.0
 
 
 @configclass
@@ -206,6 +221,8 @@ class SharedDecoderPpoAlgorithmCfg(FactoryPpoAlgorithmCfg):
     """On-policy episode mixing with a cosine state-guidance schedule."""
 
     class_name: str = "isaaclab_tasks.contrib.nist.config.agents.ppo:SharedDecoderPPO"
+    rnd_cfg: dict | None = None
+    symmetry_cfg: dict | None = None
     state_rollout_prob: float = 0.5
     state_rollout_prob_final: float = 0.0
     schedule_start: int = 5000

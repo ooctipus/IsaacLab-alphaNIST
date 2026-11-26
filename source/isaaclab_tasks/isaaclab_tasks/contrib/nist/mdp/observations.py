@@ -14,6 +14,7 @@ import warp as wp
 
 from isaaclab.managers import ManagerTermBase, SceneEntityCfg
 from isaaclab.sim.utils import resolve_matching_prims_from_source
+from isaaclab.utils.math import quat_apply_inverse
 
 from ..assembly_keypoints import KeyPointCfg
 from ..utils.pose_offset import Offset
@@ -26,11 +27,20 @@ from .assembly_variants import (
 
 if TYPE_CHECKING:
     from isaaclab.assets import Articulation, RigidObject
-    from isaaclab.envs import ManagerBasedEnv
+    from isaaclab.envs import ManagerBasedEnv, ManagerBasedRLEnv
     from isaaclab.managers import ObservationTermCfg
 
 
 _IDENTITY_OFFSET = Offset()
+
+
+def visual_auxiliary_targets(env: ManagerBasedRLEnv, robot_cfg: SceneEntityCfg) -> torch.Tensor:
+    """Return the movable part's root position in the robot base frame and the current assembly index."""
+    variants = assembly_variant_context(env)
+    robot = env.scene[robot_cfg.name].data
+    offset_w = variants.held_asset.data.root_link_pos_w.torch - robot.root_link_pos_w.torch
+    position_b = quat_apply_inverse(robot.root_link_quat_w.torch, offset_w)
+    return torch.cat((position_b, variants.variant_ids.reshape(-1, 1).to(position_b.dtype)), dim=-1)
 
 
 @wp.kernel

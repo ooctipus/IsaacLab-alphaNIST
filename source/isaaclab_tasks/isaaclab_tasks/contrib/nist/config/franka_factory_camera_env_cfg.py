@@ -32,6 +32,7 @@ from ..factory_variant_env_cfg import (
 )
 from ..factory_variant_scene_cfg import FactoryVariantSceneCfg
 from ..mdp.actions_cfg import NistGazeActionCfg
+from ..mdp.controller_history import controller_step
 from ..mdp.gaze import (
     LearnedGazeDinoTokens,
     commanded_gaze_angles,
@@ -41,6 +42,7 @@ from ..mdp.gaze import (
     motor_last_action,
 )
 from ..mdp.grasp import GraspFixationContext, update_grasp_fixation
+from ..mdp.observations import visual_auxiliary_targets
 from ..mdp.realistic_lighting import RandomizeRealisticLabLights
 from ..mdp.vision import GraspGatedDinoTokens, UniformDinoTokens, factory_depth_image, grasp_gated_gaze_angles
 from ..renderers.lab_panorama import (
@@ -65,6 +67,35 @@ from .franka_factory_cfg import FrankaActionsCfg
 from .lab_bench_cfg import LAB_GROUND_CFG, LAB_LIGHTING_CFG, LAB_MOUNT_BOARD_CFG, LAB_TABLE_CFG, LAB_TASKBOARD_CENTER
 
 _VARIANT_SCENE = FactoryVariantSceneCfg()
+
+
+@configclass
+class FactoryControllerFramesCfg(ObsGroup):
+    """Timestamped proprioception and motor commands in frame order."""
+
+    joint_pos = FactoryVariantObservationsCfg.PolicyCfg().joint_pos
+    end_effector_vel_lin_ang_b = FactoryVariantObservationsCfg.PolicyCfg().end_effector_vel_lin_ang_b
+    prev_action = FactoryVariantObservationsCfg.PolicyCfg().prev_action.replace(func=motor_last_action)
+    gaze = None
+    step = ObsTerm(func=controller_step)
+    history_length = 5
+    flatten_history_dim = False
+    concatenate_dim = -1
+    enable_corruption = False
+
+
+@configclass
+class FactoryGazeControllerFramesCfg(FactoryControllerFramesCfg):
+    """Include the executed gaze in each corresponding RGB control frame."""
+
+    gaze = ObsTerm(func=commanded_gaze_angles)
+
+
+@configclass
+class FactoryVisualTargetsCfg(ObsGroup):
+    """Clean simulator labels for the visual PPO objectives."""
+
+    targets = ObsTerm(func=visual_auxiliary_targets, params={"robot_cfg": SceneEntityCfg("robot")})
 
 
 @configclass
@@ -100,6 +131,8 @@ class FactoryDepthObservationsCfg(FactoryVariantObservationsCfg):
         concatenate_terms = True
 
     proprio: ProprioCfg = ProprioCfg()
+    controller_frames = preset(default=None, controller_history=FactoryControllerFramesCfg())
+    visual_targets = preset(default=None, visual_auxiliary=FactoryVisualTargetsCfg())
     wrist_depth_1: WristDepth1Cfg = WristDepth1Cfg()
     wrist_depth_2: WristDepth2Cfg = WristDepth2Cfg()
 
@@ -302,6 +335,7 @@ class FactoryCameraObservationsCfg(FactoryVariantObservationsCfg):
 
     vision: VisionCfg = VisionCfg()
     proprio: ProprioCfg = ProprioCfg()
+    visual_targets = preset(default=None, visual_auxiliary=FactoryVisualTargetsCfg())
 
 
 @configclass
@@ -357,6 +391,7 @@ class FactoryFoveatedObservationsCfg(FactoryFixedGazeObservationsCfg):
     proprio: ProprioCfg = ProprioCfg()
     policy: PolicyCfg = PolicyCfg()
     oracle: OracleCfg = OracleCfg()
+    controller_frames = preset(default=None, controller_history=FactoryGazeControllerFramesCfg())
 
 
 @configclass

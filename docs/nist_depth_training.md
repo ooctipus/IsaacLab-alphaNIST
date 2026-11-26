@@ -152,3 +152,71 @@ aware exploration, reset augmentation and historical-bank reproduction belong to
 later experiment recipe. Recurrent policies, RND, PPO symmetry augmentation and
 `torch.compile` are unsupported here. Simulator reset augmentation is distinct from
 PPO symmetry augmentation.
+
+## Attentive-pooling ablation
+
+The recurrent depth experiment retains the shared-decoder PPO routing, privileged
+critic, and latent alignment. Use the same one-layer 256-unit GRU for all depth
+arms by setting `agent.actor.rnn_hidden_dim=256`. The historical depth recipe
+defaults to its feed-forward decoder. For the matched action-head experiment, set
+`agent.actor.distribution_cfg.init_std=0.3` on depth to match the foveated actor.
+
+Set `agent.actor.fusion_mode` to `legacy`, `map_late`, or `map_tokens` on
+either the shared-decoder depth or the foveated RGB PPO task. The legacy mode
+uses the sensor's existing fusion. Both MAP modes read all camera tokens through
+eight learned queries and two cross-attention blocks. The RGB path keeps DINO's
+retinal RoPE and the trainable retinal patch-slot embeddings. Wrist depth uses
+one token per CNN feature-map location with a stable ordering across both views.
+
+`map_late` passes proprioception after pooling. `map_tokens` projects robot
+state, previous motor commands, and (for RGB) executed gaze into context tokens.
+The privileged depth actor retains its proprioception input during routed state
+episodes. The visual depth branch in token mode uses the same decoder input width,
+with the controller bypass zeroed. Use native playback with the same actor
+overrides to evaluate recurrent depth checkpoints.
+
+### Temporal ablation with aligned controller observations
+
+Add `controller_history` to the task's presets and set
+`agent.actor.fusion_mode=map_tokens`. For wrist depth, set
+`agent.actor.rnn_hidden_dim=256`. For foveated RGB, combine
+`presets=foveated,controller_history` with any scene presets.
+
+| Variant | `agent.actor.temporal_mode` | `env.observations.controller_frames.history_length` |
+| --- | --- | --- |
+| One-frame GRU | `gru` | `1` |
+| One-frame feed-forward | `projection` | `1` |
+| Feed-forward history | `projection` | `5` (preset default) |
+
+Both sensors use joint positions, end-effector velocity in the robot base frame,
+and the preceding motor command. RGB also includes executed gaze. A shared
+projection embeds each frame, and a learned lag embedding identifies its
+history position. MAP masks missing history at resets and reads the valid
+state tokens alongside the current camera tokens. The feed-forward arms use a
+256-unit linear projection with SiLU before the same SimBa action head. Depth
+retains the existing privileged critic, state-episode routing, and latent
+alignment. The legacy actor and observation layout remain the defaults.
+
+Use the same preset, temporal mode, and history length for native playback.
+
+### Visual auxiliary objectives
+
+Append `visual_auxiliary` to the presets for foveated RGB PPO or
+`IsaacContrib-Factory-SharedDecoder-Franka`. The following actor overrides
+enable both heads.
+
+```text
+agent.actor.object_position_loss_weight=1.0 agent.actor.task_index_loss_weight=0.1
+```
+
+The weights default to zero. A linear head predicts the movable part's XYZ root
+position in the robot base frame, in meters, using Smooth L1 loss with a 5 cm
+transition. A second head uses cross-entropy to classify the active assembly
+variant. It distinguishes sizes within a task family. Both heads supervise the
+visual embedding before the temporal core. The depth heads use the visual
+embedding even when the state policy controls the episode. Simulator labels are
+kept out of the actor and critic inputs.
+
+PPO logs each active loss alongside mean Euclidean position error in meters or
+top-1 task accuracy. For checkpoint resume or native playback, specify the same
+preset and head weights to reconstruct the trained model.

@@ -33,6 +33,36 @@ from .storage import RecurrentRolloutStorage
 from .visual_models import POLICY_BRANCH, SharedDecoderActor, SharedDecoderCritic
 
 
+def _construct_recurrent_ppo(obs, env, cfg: dict, device: str) -> PPO:
+    """Construct AlphaNIST PPO with minibatch-local trajectory padding."""
+    alg_class = resolve_callable(cfg["algorithm"].pop("class_name"))
+    actor_class = resolve_callable(cfg["actor"].pop("class_name"))
+    critic_class = resolve_callable(cfg["critic"].pop("class_name"))
+    cfg["obs_groups"] = resolve_obs_groups(obs, cfg["obs_groups"], ["actor", "critic"])
+    if any("oracle" in groups for groups in cfg["obs_groups"].values()):
+        raise ValueError("Oracle labels must remain excluded from model inputs.")
+    if cfg["algorithm"].pop("share_cnn_encoders", False):
+        raise ValueError("AlphaNIST uses separate visual actor and privileged critic encoders.")
+    actor = actor_class(obs, cfg["obs_groups"], "actor", env.num_actions, **cfg["actor"]).to(device)
+    critic = critic_class(obs, cfg["obs_groups"], "critic", 1, **cfg["critic"]).to(device)
+    print(f"Actor Model: {actor}")
+    print(f"Critic Model: {critic}")
+    storage = RecurrentRolloutStorage("rl", env.num_envs, cfg["num_steps_per_env"], obs, [env.num_actions], device)
+    algorithm = alg_class(
+        actor,
+        critic,
+        storage,
+        device=device,
+        **cfg["algorithm"],
+        multi_gpu_cfg=cfg["multi_gpu"],
+    )
+    actor.accumulate_normalization(obs)
+    critic.accumulate_normalization(obs)
+    commit_normalization((actor, critic), algorithm.is_multi_gpu)
+    algorithm.compile(cfg.get("torch_compile_mode"))
+    return algorithm
+
+
 class NistVisualPPO(PPO):
     """Memory-bounded recurrent PPO shared by all AlphaNIST camera variants."""
 
@@ -44,7 +74,14 @@ class NistVisualPPO(PPO):
         super().__init__(*args, **kwargs)
 
     def compute_auxiliary_loss(self, batch: RolloutStorage.Batch) -> tuple[torch.Tensor, dict[str, float]]:
-        return self.actor.output_mean.new_zeros(()), {}
+        actor = self._raw_actor
+        if actor.auxiliary_heads is None:
+            return self.actor.output_mean.new_zeros(()), {}
+        features = actor.auxiliary_features
+        actor.auxiliary_features = None
+        assert features is not None
+        loss, metrics = actor.auxiliary_heads.loss(features, batch.observations, batch.masks)
+        return loss, {name: value.item() for name, value in metrics.items()}
 
     def update(self) -> dict[str, float]:
         losses = self._update()
@@ -58,7 +95,7 @@ class NistVisualPPO(PPO):
         return losses
 
     def _update(self) -> dict[str, float]:
-        """Preserve the pinned PPO update while adding the gaze objective."""
+        """Preserve the pinned PPO update while adding visual objectives."""
         losses = dict(value=0.0, surrogate=0.0, entropy=0.0)
         if self.actor.is_recurrent or self.critic.is_recurrent:
             generator = self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
@@ -118,34 +155,8 @@ class NistVisualPPO(PPO):
         return losses
 
     @staticmethod
-    def construct_algorithm(obs, env, cfg: dict, device: str) -> NistVisualPPO:
-        """Inject bounded storage without patching the RSL-RL runner or factory."""
-        alg_class = resolve_callable(cfg["algorithm"].pop("class_name"))
-        actor_class = resolve_callable(cfg["actor"].pop("class_name"))
-        critic_class = resolve_callable(cfg["critic"].pop("class_name"))
-        cfg["obs_groups"] = resolve_obs_groups(obs, cfg["obs_groups"], ["actor", "critic"])
-        if any("oracle" in groups for groups in cfg["obs_groups"].values()):
-            raise ValueError("Oracle labels must remain excluded from model inputs.")
-        if cfg["algorithm"].pop("share_cnn_encoders", False):
-            raise ValueError("AlphaNIST uses separate visual actor and privileged critic encoders.")
-        actor = actor_class(obs, cfg["obs_groups"], "actor", env.num_actions, **cfg["actor"]).to(device)
-        critic = critic_class(obs, cfg["obs_groups"], "critic", 1, **cfg["critic"]).to(device)
-        print(f"Actor Model: {actor}")
-        print(f"Critic Model: {critic}")
-        storage = RecurrentRolloutStorage("rl", env.num_envs, cfg["num_steps_per_env"], obs, [env.num_actions], device)
-        algorithm = alg_class(
-            actor,
-            critic,
-            storage,
-            device=device,
-            **cfg["algorithm"],
-            multi_gpu_cfg=cfg["multi_gpu"],
-        )
-        actor.accumulate_normalization(obs)
-        critic.accumulate_normalization(obs)
-        commit_normalization((actor, critic), algorithm.is_multi_gpu)
-        algorithm.compile(cfg.get("torch_compile_mode"))
-        return algorithm
+    def construct_algorithm(obs, env, cfg: dict, device: str) -> PPO:
+        return _construct_recurrent_ppo(obs, env, cfg, device)
 
 
 class NistOraclePPO(NistVisualPPO):
@@ -161,6 +172,7 @@ class NistOraclePPO(NistVisualPPO):
         self.oracle_std = oracle_std
 
     def compute_auxiliary_loss(self, batch: RolloutStorage.Batch) -> tuple[torch.Tensor, dict[str, float]]:
+        visual_loss, metrics = super().compute_auxiliary_loss(batch)
         labels = batch.observations["oracle"]
         if batch.masks is not None:
             labels = unpad_trajectories(labels, batch.masks)
@@ -171,10 +183,9 @@ class NistOraclePPO(NistVisualPPO):
             labels,
             self.oracle_std,
         )
-        return self.oracle_weight * loss, {
-            "oracle": loss.detach().item(),
-            "oracle_valid": (labels[:, 2] > 0.5).float().mean().item(),
-        }
+        metrics["oracle"] = loss.detach().item()
+        metrics["oracle_valid"] = (labels[:, 2] > 0.5).float().mean().item()
+        return visual_loss + self.oracle_weight * loss, metrics
 
 
 STATE_LATENT_TARGET = "shared_decoder_target"
@@ -186,8 +197,8 @@ class SharedDecoderPPO(PPO):
 
     Routing and frozen rollout-time state targets are stored as training-only
     observation fields, so the standard RSL-RL storage retains them through shuffling.
-    Path selection changes only at episode boundaries. Recurrent models, RND, and
-    symmetry augmentation are intentionally unsupported by this initial algorithm.
+    Path selection changes only at episode boundaries. The actor may use a shared
+    GRU whose state is reset on the same episode boundaries.
     """
 
     def __init__(
@@ -223,8 +234,8 @@ class SharedDecoderPPO(PPO):
         if not 0 <= schedule_start < schedule_end or not math.isfinite(alignment_coef) or alignment_coef < 0:
             raise ValueError("Invalid schedule bounds or negative alignment coefficient.")
         super().__init__(*args, **kwargs)
-        if self.actor.is_recurrent or self.critic.is_recurrent or self.rnd or self.symmetry:
-            raise ValueError("SharedDecoderPPO supports feed-forward models without RND or symmetry augmentation.")
+        if self.critic.is_recurrent or self.rnd or self.symmetry:
+            raise ValueError("SharedDecoderPPO requires a feed-forward critic and disables RND and symmetry.")
         if not isinstance(self.actor, SharedDecoderActor) or not isinstance(self.critic, SharedDecoderCritic):
             raise TypeError("SharedDecoderPPO requires SharedDecoderActor and SharedDecoderCritic.")
         self.state_rollout_prob_initial = state_rollout_prob
@@ -292,20 +303,37 @@ class SharedDecoderPPO(PPO):
 
     def update(self) -> dict[str, float]:
         """Optimize branch-balanced PPO and optional one-way latent alignment."""
+        result = self._update()
+        if self._raw_actor.rnn_hidden_dim > 0 and torch.device(self.device).type == "cuda":
+            with torch.cuda.device(self.device):
+                torch.cuda.empty_cache()
+        return result
+
+    def _update(self) -> dict[str, float]:
         metrics = torch.zeros(9, device=self.device)
+        auxiliary_metrics = {}
+        auxiliary_heads = self._raw_actor.auxiliary_heads
         alignment_weight = self.alignment_coef * (self.schedule_weight if self.alignment_decay else 1.0)
         state_weight = self.state_rollout_prob / max(self.state_rollout_prob_initial, 1e-8)
         branch_weights = torch.tensor([1.0, state_weight], device=self.device)
-        generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
-        for batch in generator:
+        generate = (
+            self.storage.recurrent_mini_batch_generator
+            if self.actor.is_recurrent
+            else self.storage.mini_batch_generator
+        )
+        for batch in generate(self.num_mini_batches, self.num_learning_epochs):
             obs = batch.observations
             branch = obs[POLICY_BRANCH]
+            target = obs[STATE_LATENT_TARGET]
+            if batch.masks is not None:
+                branch = unpad_trajectories(branch, batch.masks)
+                target = target[batch.masks]
             advantages = batch.advantages
             if self.normalize_advantage_per_mini_batch:
                 advantages = self._normalize_advantages(advantages, branch)
-            self.actor(obs, stochastic_output=True)
+            self.actor(obs, masks=batch.masks, hidden_state=batch.hidden_states[0], stochastic_output=True)
             log_prob = self.actor.get_output_log_prob(batch.actions)
-            values = self.critic(obs)
+            values = self.critic(obs, masks=batch.masks)
             entropy = self.actor.output_entropy
             with torch.no_grad():
                 kl = self.actor.get_kl_divergence(batch.old_distribution_params, self.actor.output_distribution_params)
@@ -332,10 +360,15 @@ class SharedDecoderPPO(PPO):
             policy_loss = (weights * surrogate_by_branch).sum()
             value_loss = (weights * value_by_branch).sum()
             entropy_loss = (weights * entropy_by_branch).sum()
-            alignment = (self._raw_actor.visual_latent - obs[STATE_LATENT_TARGET]).square().mean()
+            alignment = (self._raw_actor.visual_latent - target).square().mean()
             loss = policy_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_loss
             if alignment_weight:
                 loss = loss + alignment_weight * alignment
+            if auxiliary_heads is not None:
+                auxiliary, scores = auxiliary_heads.loss(self._raw_actor.visual_latent, obs, batch.masks)
+                loss = loss + auxiliary
+                for name, score in scores.items():
+                    auxiliary_metrics[name] = auxiliary_metrics.get(name, 0.0) + score
 
             self.optimizer.zero_grad()
             loss.backward()
@@ -358,6 +391,8 @@ class SharedDecoderPPO(PPO):
                 )
             )
 
+        if auxiliary_metrics:
+            metrics = torch.cat((metrics, torch.stack(tuple(auxiliary_metrics.values()))))
         metrics /= self.num_learning_epochs * self.num_mini_batches
         counts = self._episode_counts.clone()
         if self.is_multi_gpu:
@@ -374,6 +409,7 @@ class SharedDecoderPPO(PPO):
             "visual_surrogate",
             "state_surrogate",
             "clip_fraction",
+            *auxiliary_metrics,
         ]
         result = dict(zip(names, metrics.tolist(), strict=True))
         for branch, name in enumerate(("visual", "state")):
@@ -414,6 +450,8 @@ class SharedDecoderPPO(PPO):
         obs = obs.copy()
         obs[POLICY_BRANCH] = torch.zeros(env.num_envs, 1, dtype=torch.bool, device=device)
         obs[STATE_LATENT_TARGET] = torch.zeros(env.num_envs, cfg["actor"]["latent_dim"], device=device)
+        if cfg["actor"].get("rnn_hidden_dim", 0) > 0:
+            return _construct_recurrent_ppo(obs, env, cfg, device)
         return PPO.construct_algorithm(obs, env, cfg, device)
 
     def _with_branch(self, obs: TensorDict) -> TensorDict:
