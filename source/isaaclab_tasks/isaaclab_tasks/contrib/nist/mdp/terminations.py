@@ -29,7 +29,6 @@ from isaaclab.managers import TerminationTermCfg as DoneTermCfg
 from ..assembly_keypoints import Offset
 from ..assembly_profile import AssemblyProfile
 from ..assembly_profile_cfg import AssemblyProfileCfg
-from ..assembly_variants import ASSEMBLY_VARIANTS
 from .assembly_variants import assembly_variant_context
 
 if TYPE_CHECKING:
@@ -136,15 +135,6 @@ class variant_progress_context(_ProgressContextBase):
     def __init__(self, cfg: DoneTermCfg, env: ManagerBasedRLEnv) -> None:
         super().__init__(cfg, env)
         self.variants = assembly_variant_context(env, cfg.params.get("variant_context", "assembly_variants"))
-        self.geometry = torch.tensor(
-            [
-                (0.0, 0.0025, -float("inf"))
-                if v.seating_face_height is None
-                else (v.seating_face_height - v.held_align.pos[2], 0.0005, -0.0005)
-                for v in ASSEMBLY_VARIANTS
-            ],
-            device=env.device,
-        )
 
     def __call__(
         self,
@@ -154,13 +144,16 @@ class variant_progress_context(_ProgressContextBase):
         fixed_asset_cfg: SceneEntityCfg,
         variant_context: str = "assembly_variants",
     ) -> torch.Tensor:
-        selected_pos, error = self.variants.closest_insertion()
-        plane, lateral_limit, minimum_depth = self.geometry[self.variants.variant_ids.long()].unbind(-1)
+        angular_limit = 0.025
+        position_error, error = self.variants.insertion_errors(success_threshold, angular_limit)
+        _, lateral_limit, minimum_depth = self.variants.seating_limits[self.variants.variant_ids.long()].unbind(-1)
         self.euler_xy_diff.copy_(error)
-        self.xy_distance.copy_(selected_pos[:, :2].norm(dim=-1))
-        self.z_distance.copy_(selected_pos[:, 2] - plane)
+        self.xy_distance.copy_(position_error[:, :2].norm(dim=-1))
+        self.z_distance.copy_(position_error[:, 2])
         bounded = minimum_depth.isfinite()
-        self.orientation_aligned.copy_(torch.where(bounded, self.euler_xy_diff <= 0.025, self.euler_xy_diff < 0.025))
+        self.orientation_aligned.copy_(
+            torch.where(bounded, self.euler_xy_diff <= angular_limit, self.euler_xy_diff < angular_limit)
+        )
         self.position_centered.copy_(
             torch.where(bounded, self.xy_distance <= lateral_limit, self.xy_distance < lateral_limit)
         )
