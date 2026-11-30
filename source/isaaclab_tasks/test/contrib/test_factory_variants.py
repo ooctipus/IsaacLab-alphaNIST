@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import ast
 import inspect
-import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1201,6 +1200,8 @@ def test_accumulator_reports_adaptive_cell_probabilities(empty_margin: bool) -> 
     accumulator.state_data = torch.empty((24, 0))
     accumulator.sampled_slots = torch.full((8,), -1, dtype=torch.long)
     accumulator.sampled_cells = torch.full_like(accumulator.sampled_slots, -1)
+    accumulator.sampled_paths = torch.zeros_like(accumulator.sampled_slots)
+    accumulator.policy_paths = ("policy",)
     accumulator._num_cells = 6
     accumulator._num_variants = 3
     accumulator.state_tag_names = ["reset_a", "reset_b"]
@@ -1236,6 +1237,8 @@ def test_accumulator_reports_adaptive_cell_probabilities(empty_margin: bool) -> 
     )
 
     expected = torch.zeros(6).scatter_add_(0, accumulator.state_cell_indices, sampled["probabilities"]).view(2, 3)
+    assert set(env.extras["log"]) == {"Metrics/success_rate"}
+    assert set(env.extras["heatmap"]) == {"Metrics/ResetSuccessRate", "Metrics/ResetProbs"}
     actual = env.extras["heatmap"]["Metrics/ResetProbs"]["values"]
     torch.testing.assert_close(actual, expected)
     torch.testing.assert_close(sampled["probabilities"][0] / sampled["probabilities"][1], torch.tensor(20.0))
@@ -1288,6 +1291,7 @@ def test_accumulator_success_monitor_tracks_every_state_slot() -> None:
     accumulator.state_data = torch.empty((24, 0))
     accumulator.sampled_slots = torch.full((8,), -1, dtype=torch.long)
     accumulator.success_monitor = None
+    accumulator.policy_paths = ("policy",)
     accumulator._success_monitor_cfg = SimpleNamespace(class_type=Monitor)
     env = SimpleNamespace(
         device="cpu",
@@ -1301,11 +1305,43 @@ def test_accumulator_success_monitor_tracks_every_state_slot() -> None:
     assert "synchronize" not in variant_reset_accumulator.__dict__
 
 
-def test_accumulator_exposes_only_the_requested_metric_schema() -> None:
-    """Keep reset reporting to two grids and one scalar curve."""
-    source = inspect.getsource(variant_reset_accumulator.__call__)
-    metrics = set(re.findall(r"Metrics/[A-Za-z_/]+", source))
-    assert metrics == {"Metrics/ResetSuccessRate", "Metrics/ResetProbs", "Metrics/success_rate"}
+def test_accumulator_keeps_separate_success_histories_at_the_same_pose() -> None:
+    """An outcome counts only for the controller assigned to that episode."""
+    policy_paths = ("vision", "state")
+    sampling = SamplerCfg(strategies=[UniformSamplingStrategyCfg()])
+    monitor = SuccessMonitorCfg()
+    cfg = SimpleNamespace(
+        params={
+            "acceptance_conditions": {},
+            "reset_assets": [],
+            "state_table_size": 1,
+            "sampling": sampling,
+            "success_monitor_cfg": monitor,
+            "policy_paths": policy_paths,
+        }
+    )
+    num_envs = 16
+    success = torch.zeros(num_envs, dtype=torch.bool)
+    env = SimpleNamespace(
+        num_envs=num_envs,
+        device="cpu",
+        scene=SimpleNamespace(_articulations={}, _rigid_objects={}),
+        termination_manager=SimpleNamespace(
+            get_term_cfg=lambda _: SimpleNamespace(func=SimpleNamespace(is_success=success))
+        ),
+        extras={},
+    )
+    accumulator = variant_reset_accumulator(cfg, env)
+    accumulator.precollecting_phase = False
+    accumulator.state_cell_indices.fill_(0)
+    env_ids = torch.arange(num_envs)
+    torch.manual_seed(7)
+    accumulator(env, env_ids, [], {}, 1, monitor, sampling, policy_paths=policy_paths)
+    assert accumulator.sampled_paths.unique().numel() == 2
+    success.copy_(accumulator.sampled_paths.bool())
+    accumulator(env, env_ids, [], {}, 1, monitor, sampling, policy_paths=policy_paths)
+    torch.testing.assert_close(accumulator.success_monitor.get_success_rate(), torch.tensor([0.0, 1.0]))
+    assert accumulator.sampled_slots.eq(0).all()
 
 
 @pytest.mark.kitless

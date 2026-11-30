@@ -15,11 +15,26 @@ import torch
 from isaaceye.learning.fusion import FusionLayer
 from rsl_rl.models import RNNModel
 from rsl_rl.modules import RNN, HiddenState
+from rsl_rl.modules.distribution import HeteroscedasticGaussianDistribution
 from rsl_rl.utils import unpad_trajectories
 from tensordict import TensorDict
 from torch import nn
+from torch.distributions import Normal
 
 from isaaclab_tasks.contrib.nist.config.agents.models import SimBaModel, SimBaNetwork
+
+
+class FoveatedGaussianDistribution(HeteroscedasticGaussianDistribution):
+    """Retain the motor noise bounds and allow lower supervised gaze noise."""
+
+    def update(self, mlp_output: torch.Tensor) -> None:
+        mean, scale = mlp_output.unbind(dim=-2)
+        bounds = self.log_std_range if self.std_type == "log" else self.std_range
+        gaze_floor = math.log(1e-4) if self.std_type == "log" else 1e-4
+        std = torch.cat((scale[..., :-2].clamp(*bounds), scale[..., -2:].clamp(gaze_floor, bounds[1])), dim=-1)
+        if self.std_type == "log":
+            std = std.exp()
+        self._distribution = Normal(mean, std)
 
 
 class VisionFusion(nn.Module):
@@ -38,11 +53,13 @@ class VisionFusion(nn.Module):
         blocks: int = 2,
         spatial_channels: int = 4,
         output_dim: int = 128,
+        use_mixed_precision: bool = False,
     ) -> None:
         super().__init__()
         if min(vision_dim, vision_tokens, width, heads, blocks, spatial_channels, output_dim) <= 0 or width % heads:
             raise ValueError("Fusion dimensions must be positive and width divisible by heads.")
         self.vision_tokens = vision_tokens
+        self.use_mixed_precision = use_mixed_precision
         self.vision_projection = nn.Linear(vision_dim, width)
         self.position_embedding = nn.Parameter(torch.empty(vision_tokens, width))
         nn.init.normal_(self.position_embedding)
@@ -57,13 +74,39 @@ class VisionFusion(nn.Module):
 
     def forward(self, vision: torch.Tensor) -> torch.Tensor:
         """Fuse spatial tokens with shape (batch, patches, channels)."""
-        visual = self.vision_projection(vision.float()) + self.position_embedding
-        tokens = torch.cat((self.cls.expand(len(vision), -1, -1), visual), dim=1)
+        if self.use_mixed_precision and vision.is_cuda:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                return self._fuse(vision).float()
+        return self._fuse(vision)
+
+    def _fuse(self, vision: torch.Tensor) -> torch.Tensor:
+        visual = self.vision_projection(vision.float())
+        position_embedding, cls = self.position_embedding, self.cls
+        if self.use_mixed_precision:
+            # Keep FP32 parameters without promoting the entire token sequence.
+            position_embedding = position_embedding.to(visual.dtype)
+            cls = cls.to(visual.dtype)
+        visual = visual + position_embedding
+        tokens = torch.cat((cls.expand(len(vision), -1, -1), visual), dim=1)
         for block in self.blocks:
             tokens = block(tokens, self.allowed[None, None])
         tokens = self.norm(tokens)
         spatial = self.spatial_projection(tokens[:, 1:]).flatten(1)
         return self.readout(torch.cat((tokens[:, 0], spatial), dim=-1))
+
+
+class FoveatedRgbEncoder(VisionFusion):
+    """Encode cached DINO tokens using the existing fusion and positional embeddings."""
+
+    def __init__(self, input_shape: tuple[int, ...], output_dim: int = 128, use_mixed_precision: bool = True) -> None:
+        if len(input_shape) != 2:
+            raise ValueError("Expected foveated RGB tokens with shape (patches, channels).")
+        super().__init__(
+            vision_dim=input_shape[1],
+            vision_tokens=input_shape[0],
+            output_dim=output_dim,
+            use_mixed_precision=use_mixed_precision,
+        )
 
 
 class VisualRecurrentModel(RNNModel):
@@ -322,12 +365,16 @@ class SharedDecoderActor(SimBaModel):
         self.state_encoder.accumulate_normalization(obs)
 
     def as_jit(self) -> nn.Module:
-        """Export the two-wrist visual actor without state inputs or routing metadata."""
-        return _SharedDecoderVisualExport(self)
+        """Export the visual actor without state inputs or routing metadata."""
+        if list(self.encoded_obs_groups) == ["vision"]:
+            return _SharedDecoderRgbExport(self)
+        return _SharedDecoderDepthExport(self)
 
     def as_onnx(self, verbose: bool = False) -> nn.Module:
         """Return the visual-only actor with ONNX input metadata."""
-        return _SharedDecoderVisualOnnx(self, verbose)
+        if list(self.encoded_obs_groups) == ["vision"]:
+            return _SharedDecoderRgbExport(self, verbose)
+        return _SharedDecoderDepthExport(self, verbose)
 
 
 class SharedDecoderCritic(SimBaModel):
@@ -356,30 +403,39 @@ class SharedDecoderCritic(SimBaModel):
 
 
 class _SharedDecoderVisualExport(nn.Module):
-    """Standalone visual inference with no retained privileged encoder."""
+    """Common visual-only decoder and its deployment input metadata."""
 
-    def __init__(self, model: SharedDecoderActor) -> None:
+    is_recurrent = False
+
+    def __init__(self, model: SharedDecoderActor, verbose: bool = False) -> None:
         super().__init__()
-        if len(model.encoded_obs_groups) != 2:
-            raise ValueError("Shared-decoder export requires exactly two wrist-image groups.")
-        first, second = model.encoded_obs_groups
+        self.verbose = verbose
+        self.state_dim = model.obs_dim
+        self.image_groups = list(model.encoded_obs_groups)
+        self.image_shapes = [model.encoder_input_shapes[group] for group in self.image_groups]
         self.obs_normalizer = copy.deepcopy(model.obs_normalizer)
-        self.first_normalizer = copy.deepcopy(model.encoder_normalizers[first])
-        self.second_normalizer = copy.deepcopy(model.encoder_normalizers[second])
-        self.first_encoder = copy.deepcopy(model.encoders[first])
-        self.second_encoder = copy.deepcopy(model.encoders[second])
         self.visual_head = copy.deepcopy(model.visual_projection)
         self.latent_normalizer = copy.deepcopy(model.latent_normalizer)
         self.decoder = copy.deepcopy(model.mlp)
         self.deterministic_output = model.distribution.as_deterministic_output_module()
 
-    def forward(self, proprio: torch.Tensor, image_1: torch.Tensor, image_2: torch.Tensor) -> torch.Tensor:
-        """Return requested actions from deployment observations only."""
+    def decode(self, proprio: torch.Tensor, encoded: torch.Tensor) -> torch.Tensor:
         proprio = self.obs_normalizer(proprio)
-        first = self.first_encoder(self.first_normalizer(image_1))
-        second = self.second_encoder(self.second_normalizer(image_2))
-        latent = self.latent_normalizer(self.visual_head(torch.cat((proprio, first, second), dim=-1)))
+        latent = self.latent_normalizer(self.visual_head(torch.cat((proprio, encoded), dim=-1)))
         return self.deterministic_output(self.decoder(torch.cat((proprio, latent), dim=-1)))
+
+    @torch.jit.unused
+    def get_dummy_inputs(self) -> tuple[torch.Tensor, ...]:
+        """Return representative deployment inputs for ONNX tracing."""
+        return (torch.zeros(1, self.state_dim), *(torch.zeros(1, *shape) for shape in self.image_shapes))
+
+    @property
+    def input_names(self) -> list[str]:
+        return ["proprio"] + self.image_groups
+
+    @property
+    def output_names(self) -> list[str]:
+        return ["actions"]
 
     @torch.jit.export
     def reset(self) -> None:
@@ -387,24 +443,28 @@ class _SharedDecoderVisualExport(nn.Module):
         pass
 
 
-class _SharedDecoderVisualOnnx(_SharedDecoderVisualExport):
-    is_recurrent = False
+class _SharedDecoderRgbExport(_SharedDecoderVisualExport):
+    def __init__(self, model: SharedDecoderActor, verbose: bool = False) -> None:
+        super().__init__(model, verbose)
+        self.encoder = copy.deepcopy(model.encoders["vision"])
+        self.normalizer = copy.deepcopy(model.encoder_normalizers["vision"])
 
-    def __init__(self, model: SharedDecoderActor, verbose: bool) -> None:
-        super().__init__(model)
-        self.verbose = verbose
-        self.state_dim = model.obs_dim
-        self.image_groups = list(model.encoded_obs_groups)
-        self.image_shapes = [model.encoder_input_shapes[group] for group in self.image_groups]
+    def forward(self, proprio: torch.Tensor, vision: torch.Tensor) -> torch.Tensor:
+        return self.decode(proprio, self.encoder(self.normalizer(vision)))
 
-    def get_dummy_inputs(self) -> tuple[torch.Tensor, ...]:
-        """Return representative deployment inputs for ONNX tracing."""
-        return (torch.zeros(1, self.state_dim), *(torch.zeros(1, *shape) for shape in self.image_shapes))
 
-    @property
-    def input_names(self) -> list[str]:
-        return ["proprio", *self.image_groups]
+class _SharedDecoderDepthExport(_SharedDecoderVisualExport):
+    def __init__(self, model: SharedDecoderActor, verbose: bool = False) -> None:
+        super().__init__(model, verbose)
+        if len(self.image_groups) != 2:
+            raise ValueError("Shared-decoder depth export requires exactly two wrist-image groups.")
+        first, second = self.image_groups
+        self.first_normalizer = copy.deepcopy(model.encoder_normalizers[first])
+        self.second_normalizer = copy.deepcopy(model.encoder_normalizers[second])
+        self.first_encoder = copy.deepcopy(model.encoders[first])
+        self.second_encoder = copy.deepcopy(model.encoders[second])
 
-    @property
-    def output_names(self) -> list[str]:
-        return ["actions"]
+    def forward(self, proprio: torch.Tensor, image_1: torch.Tensor, image_2: torch.Tensor) -> torch.Tensor:
+        first = self.first_encoder(self.first_normalizer(image_1))
+        second = self.second_encoder(self.second_normalizer(image_2))
+        return self.decode(proprio, torch.cat((first, second), dim=-1))

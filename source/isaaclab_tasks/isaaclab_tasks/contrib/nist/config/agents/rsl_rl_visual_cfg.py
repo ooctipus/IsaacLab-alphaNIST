@@ -137,15 +137,6 @@ class FactoryFoveatedOracleDaggerRunnerCfg(FactoryFoveatedDaggerRunnerCfg):
 
 
 @configclass
-class FactoryCameraPPORunnerCfg(PresetCfg):
-    foveated = FactoryFoveatedOraclePPORunnerCfg()
-    uniform_scene = FactoryUniformScenePPORunnerCfg()
-    uniform_wrist_scene = FactoryUniformWristScenePPORunnerCfg()
-    scene_v2 = FactoryUniformScenePPORunnerCfg(experiment_name="nist_scene_v2_ppo")
-    default = foveated
-
-
-@configclass
 class DepthEncoderCfg(SimBaModelCfg.EncoderCfg):
     class_name: str = "isaaclab_tasks.contrib.nist.config.agents.visual_models:DepthEncoder"
     output_dim: int = 128
@@ -229,3 +220,63 @@ class FactorySharedDecoderPPORunnerCfg(FactoryDepthPPORunnerCfg):
     actor: SharedDecoderActorCfg = SharedDecoderActorCfg()
     critic: SharedDecoderCriticCfg = SharedDecoderCriticCfg()
     algorithm: SharedDecoderPpoAlgorithmCfg = SharedDecoderPpoAlgorithmCfg()
+
+
+@configclass
+class FoveatedSharedDecoderPpoAlgorithmCfg(SharedDecoderPpoAlgorithmCfg):
+    oracle_weight: float = 1.0
+    oracle_std: float = 1e-4
+
+
+@configclass
+class FoveatedRgbEncoderCfg(SimBaModelCfg.EncoderCfg):
+    class_name: str = "isaaclab_tasks.contrib.nist.config.agents.visual_models:FoveatedRgbEncoder"
+    output_dim: int = 128
+    compile: bool = True
+    use_mixed_precision: bool = True
+
+
+@configclass
+class FactoryFoveatedFeedForwardPPORunnerCfg(FactorySharedDecoderPPORunnerCfg):
+    """Replace the depth encoders with RGB token fusion and supervise gaze."""
+
+    logger = "wandb"
+    wandb_project = "fovi-alpha-nist"
+    experiment_name = "nist_foveated_feedforward_ppo"
+    obs_groups = {
+        "actor": ["proprio", "vision"],
+        "state_actor": ["policy", "perception", "grasp_confirmation"],
+        "critic": ["policy", "perception", "proprio"],
+    }
+    actor = SharedDecoderActorCfg(
+        visual_model_cfg=DepthActorCfg(encoder_cfg={"vision": FoveatedRgbEncoderCfg()}),
+        distribution_cfg=RslRlMLPModelCfg.HeteroscedasticGaussianDistributionCfg(
+            class_name="isaaclab_tasks.contrib.nist.config.agents.visual_models:FoveatedGaussianDistribution",
+            init_std=1.0,
+            std_type="log",
+            std_range=(0.05, 2.0),
+        ),
+    )
+    algorithm = FoveatedSharedDecoderPpoAlgorithmCfg(
+        state_rollout_prob=0.0,
+        alignment_coef=0.0,
+    )
+
+
+@configclass
+class FactoryFoveatedStateGuidedPPORunnerCfg(FactoryFoveatedFeedForwardPPORunnerCfg):
+    """Use the shared-depth episode routing and latent alignment with foveated RGB."""
+
+    experiment_name = "nist_foveated_state_guided_ppo"
+    algorithm = FoveatedSharedDecoderPpoAlgorithmCfg()
+
+
+@configclass
+class FactoryCameraPPORunnerCfg(PresetCfg):
+    foveated = FactoryFoveatedOraclePPORunnerCfg()
+    foveated_feedforward = FactoryFoveatedFeedForwardPPORunnerCfg()
+    foveated_state_guided = FactoryFoveatedStateGuidedPPORunnerCfg()
+    uniform_scene = FactoryUniformScenePPORunnerCfg()
+    uniform_wrist_scene = FactoryUniformWristScenePPORunnerCfg()
+    scene_v2 = FactoryUniformScenePPORunnerCfg(experiment_name="nist_scene_v2_ppo")
+    default = foveated

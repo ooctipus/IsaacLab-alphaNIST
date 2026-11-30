@@ -202,6 +202,8 @@ class SharedDecoderPPO(PPO):
         alignment_coef: float = 0.1,
         alignment_decay: bool = True,
         state_rollout_prob_floor: float | None = None,
+        oracle_weight: float = 0.0,
+        oracle_std: float = 1e-4,
         **kwargs,
     ) -> None:
         """Configure episode mixing and cosine decay to visual-only PPO.
@@ -216,6 +218,8 @@ class SharedDecoderPPO(PPO):
             alignment_decay: Whether to decay alignment along with the state rollout schedule.
             state_rollout_prob_floor: Optional lower bound on the scheduled state probability. Unlike
                 ``state_rollout_prob_final``, this clamps the original curve without changing its earlier values.
+            oracle_weight: Weight of gaze supervision on the generating branch.
+            oracle_std: Target standard deviation for the two gaze commands.
             **kwargs: Keyword arguments forwarded to RSL-RL PPO.
         """
         if not 0 <= state_rollout_prob_final <= state_rollout_prob <= 1:
@@ -229,6 +233,14 @@ class SharedDecoderPPO(PPO):
             raise ValueError("SharedDecoderPPO supports feed-forward models without RND or symmetry augmentation.")
         if not isinstance(self.actor, SharedDecoderActor) or not isinstance(self.critic, SharedDecoderCritic):
             raise TypeError("SharedDecoderPPO requires SharedDecoderActor and SharedDecoderCritic.")
+        if not math.isfinite(oracle_weight) or oracle_weight < 0:
+            raise ValueError("oracle_weight must be finite and nonnegative.")
+        if not math.isfinite(oracle_std) or oracle_std <= 0:
+            raise ValueError("oracle_std must be finite and positive.")
+        if oracle_weight and self.storage.actions.shape[-1] != 10:
+            raise ValueError("Oracle supervision requires eight motor actions followed by two gaze actions.")
+        self.oracle_weight = oracle_weight
+        self.oracle_std = oracle_std
         self.state_rollout_prob_initial = state_rollout_prob
         self.state_rollout_prob_final = state_rollout_prob_final
         self.schedule_start = schedule_start
@@ -238,6 +250,7 @@ class SharedDecoderPPO(PPO):
         self.state_rollout_prob_floor = state_rollout_prob_floor
         self.schedule_updates = 0
         self._state_episode_mask: torch.Tensor | None = None
+        self._reset_policy_routing = "reset_policy_branch" in self.storage.observations
         self._episode_counts = torch.zeros(2, 3, device=self.device)
 
     @property
@@ -259,7 +272,7 @@ class SharedDecoderPPO(PPO):
     def act(self, obs: TensorDict) -> torch.Tensor:
         """Sample from the selected path and retain its actual behavior likelihood."""
         if self._state_episode_mask is None:
-            self._state_episode_mask = torch.rand(obs.batch_size[0], device=self.device) < self.state_rollout_prob
+            self._state_episode_mask = self._sample_state_episodes(obs)
         routed_obs = self._with_branch(obs)
         actions = super().act(routed_obs)
         # Rollout parameters and normalization are fixed, giving a stable target for all PPO epochs.
@@ -276,7 +289,7 @@ class SharedDecoderPPO(PPO):
             self._episode_counts[branch, 1] += (selected * successes).sum()
             self._episode_counts[branch, 2] += (self._state_episode_mask == bool(branch)).sum()
         super().process_env_step(obs, rewards, dones, extras)
-        sampled = torch.rand(finished.shape, device=self.device) < self.state_rollout_prob
+        sampled = self._sample_state_episodes(obs)
         self._state_episode_mask = torch.where(finished, sampled, self._state_episode_mask)
 
     def compute_returns(self, obs: TensorDict) -> None:
@@ -294,9 +307,13 @@ class SharedDecoderPPO(PPO):
 
     def update(self) -> dict[str, float]:
         """Optimize branch-balanced PPO and optional one-way latent alignment."""
-        metrics = torch.zeros(9, device=self.device)
-        alignment_weight = self.alignment_coef * (self.schedule_weight if self.alignment_decay else 1.0)
-        state_weight = self.state_rollout_prob / max(self.state_rollout_prob_initial, 1e-8)
+        metrics = torch.zeros(11 if self.oracle_weight else 9, device=self.device)
+        alignment_weight = self.alignment_coef * (
+            self.schedule_weight if self.alignment_decay and not self._reset_policy_routing else 1.0
+        )
+        state_weight = (
+            1.0 if self._reset_policy_routing else self.state_rollout_prob / max(self.state_rollout_prob_initial, 1e-8)
+        )
         branch_weights = torch.tensor([1.0, state_weight], device=self.device)
         generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
         for batch in generator:
@@ -339,6 +356,18 @@ class SharedDecoderPPO(PPO):
             if alignment_weight:
                 loss = loss + alignment_weight * alignment
 
+            if self.oracle_weight:
+                labels = obs["oracle"]
+                oracle = gaze_loss(
+                    self.actor.output_mean[..., -2:].float(),
+                    self.actor.output_std[..., -2:].float(),
+                    labels,
+                    self.oracle_std,
+                )
+                loss = loss + self.oracle_weight * oracle
+                metrics[9] += oracle.detach()
+                metrics[10] += (labels[:, 2] > 0.5).float().mean()
+
             self.optimizer.zero_grad()
             loss.backward()
             if self.is_multi_gpu:
@@ -346,7 +375,7 @@ class SharedDecoderPPO(PPO):
             torch.nn.utils.clip_grad_norm_(self.actor.parameters(), self.max_grad_norm)
             torch.nn.utils.clip_grad_norm_(self.critic.parameters(), self.max_grad_norm)
             self.optimizer.step()
-            metrics += torch.stack(
+            metrics[:9] += torch.stack(
                 (
                     value_loss.detach(),
                     policy_loss.detach(),
@@ -377,13 +406,16 @@ class SharedDecoderPPO(PPO):
             "state_surrogate",
             "clip_fraction",
         ]
+        if self.oracle_weight:
+            names.extend(("oracle", "oracle_valid"))
         result = dict(zip(names, metrics.tolist(), strict=True))
         for branch, name in enumerate(("visual", "state")):
             result[f"{name}_episodes"] = counts[branch, 0].item()
             if counts[branch, 0] > 0:
                 result[f"{name}_success_rate"] = (counts[branch, 1] / counts[branch, 0]).item()
         result["state_rollout_fraction"] = (counts[1, 2] / counts[:, 2].sum().clamp_min(1)).item()
-        result["state_rollout_probability"] = self.state_rollout_prob
+        if not self._reset_policy_routing:
+            result["state_rollout_probability"] = self.state_rollout_prob
         result["alignment_weight"] = alignment_weight
         result["state_loss_weight"] = state_weight
         commit_normalization((self.actor, self.critic), self.is_multi_gpu)
@@ -413,10 +445,20 @@ class SharedDecoderPPO(PPO):
     @staticmethod
     def construct_algorithm(obs: TensorDict, env: VecEnv, cfg: dict, device: str) -> SharedDecoderPPO:
         """Add route and latent-target fields to the standard PPO rollout storage."""
+        auxiliary_groups = {"oracle", "reset_policy_branch"}
+        if any(auxiliary_groups.intersection(groups) for groups in cfg["obs_groups"].values()):
+            raise ValueError("Oracle labels and reset policy routing must remain excluded from model inputs.")
+        if cfg["algorithm"].get("oracle_weight", 0) and "oracle" not in obs:
+            raise ValueError("Oracle supervision requires the training-only oracle observation group.")
         obs = obs.copy()
         obs[POLICY_BRANCH] = torch.zeros(env.num_envs, 1, dtype=torch.bool, device=device)
         obs[STATE_LATENT_TARGET] = torch.zeros(env.num_envs, cfg["actor"]["latent_dim"], device=device)
         return PPO.construct_algorithm(obs, env, cfg, device)
+
+    def _sample_state_episodes(self, obs: TensorDict) -> torch.Tensor:
+        if self._reset_policy_routing:
+            return obs["reset_policy_branch"].view(-1).bool().clone()
+        return torch.rand(obs.batch_size[0], device=self.device) < self.state_rollout_prob
 
     def _with_branch(self, obs: TensorDict) -> TensorDict:
         routed = obs.copy()

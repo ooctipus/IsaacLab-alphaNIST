@@ -33,6 +33,7 @@ from isaaclab_tasks.contrib.nist.assembly_variants import ASSEMBLY_VARIANT_NAMES
 from isaaclab_tasks.contrib.nist.config.agents.models import SimBaModel
 from isaaclab_tasks.contrib.nist.config.agents.ppo import STATE_LATENT_TARGET, SharedDecoderPPO
 from isaaclab_tasks.contrib.nist.config.agents.rsl_rl_visual_cfg import (
+    FactoryCameraPPORunnerCfg,
     FactorySharedDecoderPPORunnerCfg,
     SharedDecoderActorCfg,
     SharedDecoderCriticCfg,
@@ -1454,6 +1455,55 @@ def _collect_shared_decoder(algorithm, obs):
             )
         algorithm.compute_returns(obs)
     return obs
+
+
+@pytest.mark.kitless
+@pytest.mark.parametrize("preset", ["foveated_feedforward", "foveated_state_guided"])
+def test_feedforward_rgb_oracle_updates_the_generating_actor(preset):
+    torch.manual_seed(42)
+    runner = resolve_presets(FactoryCameraPPORunnerCfg(), selected=(preset,))
+    cfg = runner.to_dict()
+    cfg["num_steps_per_env"] = 1
+    cfg["multi_gpu"] = None
+    cfg["algorithm"].update(
+        num_learning_epochs=1, num_mini_batches=1, learning_rate=1e-5, schedule="fixed", entropy_coef=0.0
+    )
+    num_envs = 16
+    obs = _observations_shared_decoder(num_envs)
+    obs["grasp_confirmation"] = torch.randint(2, (num_envs, 1)).float()
+    obs["vision"] = torch.randn(num_envs, 4, 16)
+    obs["oracle"] = torch.tensor([0.7, -0.6, 1.0]).expand(num_envs, -1)
+    guided = preset == "foveated_state_guided"
+    if guided:
+        obs["reset_policy_branch"] = torch.arange(num_envs).remainder(2).bool().unsqueeze(-1)
+    env = SimpleNamespace(num_envs=num_envs, num_actions=10)
+    algorithm = SharedDecoderPPO.construct_algorithm(obs, env, cfg, "cpu")
+    with torch.inference_mode():
+        assert algorithm.act(obs).shape == (num_envs, 10)
+        algorithm.process_env_step(obs, torch.zeros(num_envs), torch.ones(num_envs).bool(), {})
+        algorithm.compute_returns(obs)
+    algorithm.storage.advantages = torch.zeros_like(algorithm.storage.advantages)
+    routed = algorithm.storage.observations.flatten(0, 1)
+    state_mask = routed[POLICY_BRANCH].squeeze(-1)
+    assert (~state_mask).any()
+    if guided:
+        torch.testing.assert_close(state_mask, obs["reset_policy_branch"].squeeze(-1))
+    else:
+        assert not state_mask.any()
+    targets = obs["oracle"][:, :2]
+    with torch.no_grad():
+        before = (algorithm.actor(routed)[:, -2:] - targets).norm(dim=-1)
+    losses = algorithm.update()
+    with torch.no_grad():
+        after = (algorithm.actor(routed)[:, -2:] - targets).norm(dim=-1)
+        assert after[~state_mask].mean() < before[~state_mask].mean()
+        if state_mask.any():
+            assert after[state_mask].mean() < before[state_mask].mean()
+        assert losses["oracle_valid"] == 1.0
+        visual = obs.select("proprio", "vision")
+        expected = algorithm.actor(visual)
+        exported = torch.jit.script(algorithm.actor.as_jit())
+        torch.testing.assert_close(exported(visual["proprio"], visual["vision"]), expected)
 
 
 @pytest.mark.kitless

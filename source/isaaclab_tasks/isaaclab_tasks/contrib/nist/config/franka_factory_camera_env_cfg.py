@@ -35,12 +35,14 @@ from ..mdp.actions_cfg import NistGazeActionCfg
 from ..mdp.gaze import (
     LearnedGazeDinoTokens,
     commanded_gaze_angles,
+    confirmed_grasp,
     grasp_gated_oracle_labels,
     motor_action_l2,
     motor_action_rate_l2,
     motor_last_action,
 )
 from ..mdp.grasp import GraspFixationContext, update_grasp_fixation
+from ..mdp.observations import reset_policy_branch
 from ..mdp.realistic_lighting import RandomizeRealisticLabLights
 from ..mdp.vision import GraspGatedDinoTokens, UniformDinoTokens, factory_depth_image, grasp_gated_gaze_angles
 from ..renderers.lab_panorama import (
@@ -431,6 +433,77 @@ class FactoryFoveatedOracleEnvCfg(FactoryVisionEnvCfg):
 
 
 @configclass
+class FactoryFullRangeFoveatedSceneCfg(FactoryVariantSceneCfg):
+    """Use the depth task's board and table with RGB and grasp-confirmation sensors."""
+
+    num_envs: int = 16
+    eye = FactoryFoveatedSceneCfg().eye
+    left_finger_target_contact = FrankaFactoryTrainingSceneCfg().left_finger_target_contact
+    right_finger_target_contact = FrankaFactoryTrainingSceneCfg().right_finger_target_contact
+
+
+@configclass
+class FactoryFullRangeFoveatedObservationsCfg(FactoryFoveatedObservationsCfg):
+    @configclass
+    class ProprioCfg(FactoryDepthObservationsCfg.ProprioCfg):
+        prev_action = FactoryDepthObservationsCfg.ProprioCfg().prev_action.replace(func=motor_last_action)
+        gaze = ObsTerm(func=commanded_gaze_angles)
+
+    @configclass
+    class GraspConfirmationCfg(ObsGroup):
+        grasp = ObsTerm(func=confirmed_grasp)
+        enable_corruption = False
+
+    proprio: ProprioCfg = ProprioCfg()
+    grasp_confirmation: GraspConfirmationCfg = GraspConfirmationCfg()
+
+
+@configclass
+class FactoryFullRangeFoveatedEnvCfg(FactoryVariantEnvCfg):
+    """Feed-forward RGB comparison on the full-range depth task's physical scene."""
+
+    scene: FactoryFullRangeFoveatedSceneCfg = FactoryFullRangeFoveatedSceneCfg()
+    events: FrankaFactoryTrainingEventCfg = FrankaFactoryTrainingEventCfg()
+    terminations: FrankaFactoryTrainingTerminationsCfg = FrankaFactoryTrainingTerminationsCfg()
+    observations: FactoryFullRangeFoveatedObservationsCfg = FactoryFullRangeFoveatedObservationsCfg()
+    actions: FactoryGazeActionsCfg = FactoryGazeActionsCfg()
+    num_rerenders_on_reset: int = 1
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.rewards.action_l2.func = motor_action_l2
+        self.rewards.action_rate_l2.func = motor_action_rate_l2
+        self.rewards.success_reward.weight = 25.0
+        self.terminations.progress_context.params["position_tolerance"] = 0.002
+
+
+@configclass
+class FactoryGuidedFoveatedObservationsCfg(FactoryFullRangeFoveatedObservationsCfg):
+    @configclass
+    class ResetPolicyBranchCfg(ObsGroup):
+        branch = ObsTerm(func=reset_policy_branch)
+        enable_corruption = False
+
+    reset_policy_branch: ResetPolicyBranchCfg = ResetPolicyBranchCfg()
+
+
+@configclass
+class FactoryStateGuidedFoveatedEnvCfg(FactoryFullRangeFoveatedEnvCfg):
+    """Let SGS sample the controller together with the reset state during training."""
+
+    observations: FactoryGuidedFoveatedObservationsCfg = FactoryGuidedFoveatedObservationsCfg()
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.events.reset_strategies.params["policy_paths"] = ("vision", "state")
+
+    def play_mode(self) -> None:
+        super().play_mode()
+        self.events.reset_strategies.params.pop("policy_paths", None)
+        self.observations.reset_policy_branch = None
+
+
+@configclass
 class FactoryUniformSceneEnvCfg(FactoryVisionEnvCfg):
     scene: FactoryUniformSceneCfg = FactoryUniformSceneCfg(num_envs=64)
     observations: FactoryCameraObservationsCfg = FactoryCameraObservationsCfg()
@@ -448,6 +521,8 @@ class FactoryUniformWristSceneEnvCfg(FactoryUniformSceneEnvCfg):
 @configclass
 class FactoryCameraEnvCfg(PresetCfg):
     foveated = FactoryFoveatedOracleEnvCfg()
+    foveated_feedforward = FactoryFullRangeFoveatedEnvCfg()
+    foveated_state_guided = FactoryStateGuidedFoveatedEnvCfg()
     uniform_scene = FactoryUniformSceneEnvCfg()
     uniform_wrist_scene = FactoryUniformWristSceneEnvCfg()
     # Keep the previously released uniform D415 preset spelling.

@@ -96,6 +96,11 @@ class LearnedGazeDinoTokens(GoalDinoTokens):
     gaze_angles = staticmethod(commanded_gaze_angles)
 
 
+def confirmed_grasp(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """Report whether the oracle has switched fixation from the part to the receptacle."""
+    return grasp_fixation_context(env).grasped[:, None].float()
+
+
 def grasp_gated_oracle_labels(env: ManagerBasedRLEnv) -> torch.Tensor:
     """Store current-observation gaze labels in a separate training-only group."""
     gaze = env.action_manager.get_term("gaze")

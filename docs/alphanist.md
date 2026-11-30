@@ -97,6 +97,36 @@ uv run --extra alphanist isaaclab train --rl_library rsl_rl \
   --num_envs 16 --max_iterations 2 --logger tensorboard
 ```
 
+### Feed-forward RGB comparison with wrist depth
+
+Use the common camera task with `presets=foveated_feedforward` for RGB-only rollouts
+or `presets=foveated_state_guided` for mixed RGB and privileged-state rollouts.
+Both presets use the wrist-depth task's full-range board placement and reset
+workspace. They use the calibrated foveated D415, frozen DINO tokens and the
+existing positional fusion in place of the depth CNNs. BF16 autocast is scoped
+to RGB fusion. The feed-forward SimBa
+projection, shared decoder, and branch value heads come from shared-decoder depth
+PPO. Both actors in the guided preset emit the same eight motor and two gaze
+actions. The oracle supervises gaze for the actor that generated each transition.
+Deployment takes proprioception and RGB tokens.
+
+The presets use a 14-second horizon, step gripper, 2 mm position tolerance, success
+reward weight 25, and an 8192-entry SGS bank per rank. PPO uses 32 rollout steps,
+five epochs, four minibatches, and adaptive learning rate starting at `1e-4`.
+Both presets use coverage-based bank collection. In the guided preset, SGS keeps
+independent success histories for the state and visual actors at each stored
+pose and samples the pose and controller together. The latent alignment weight
+is 0.1. This follows the routing and PPO recipe from the historical
+`sgs2-4db04ed150e24954a702399b` sweep with the current Factory assets and physics.
+Playback uses visual control and a uniform reset sampler.
+
+```bash
+uv run --extra alphanist isaaclab train \
+  --task IsaacContrib-Factory-Variant-Camera-Franka --rl_library rsl_rl \
+  --num_envs 1024 --seed 42 presets=foveated_state_guided \
+  env.observations.vision.tokens.params.reference="$ALPHANIST_DINO"
+```
+
 For visual-policy resume, supply its checkpoint with `--checkpoint` and the matching
 agent recipe. `--max_iterations` specifies additional updates. Checkpoint observation
 and action dimensions must remain compatible. Historical policies require further
@@ -112,7 +142,7 @@ so DINO can encode each rectangular frame directly as whole patches. The
 foveated policy uses the calibrated 1920 by 1080 D415 optics on its 128 by 128
 retinal grid. On all vision task entry points, `legacy_camera` restores the selected
 policy's original scene lens and mount. `legacy_scene` restores its previous
-bench and reset ranges. Combine them to reproduce a historical setup.
+bench and reset ranges on the measured-bench presets. Combine them to reproduce a historical setup.
 The research playback tool restores saved uniform raster sizes. When resuming
 an older square uniform checkpoint with `isaaclab train`, pass
 `env.scene.eye.height=128` and, for a wrist policy, `env.scene.wrist_eye.height=128`.

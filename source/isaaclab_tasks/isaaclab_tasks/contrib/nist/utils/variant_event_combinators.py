@@ -56,6 +56,10 @@ class variant_reset_accumulator(ManagerTermBase):
 
         self.sampled_slots = torch.full((env.num_envs,), -1, device=env.device, dtype=torch.long)
         self.sampled_cells = torch.full_like(self.sampled_slots, -1)
+        self.sampled_paths = torch.zeros_like(self.sampled_slots)
+        self.policy_paths = tuple(cfg.params.get("policy_paths", ("policy",)))
+        if not self.policy_paths or len(set(self.policy_paths)) != len(self.policy_paths):
+            raise ValueError("policy_paths must contain distinct policy names.")
         self.precollecting_phase = True
         self._sampling_cfg: SamplerCfg = cfg.params["sampling"]
 
@@ -88,6 +92,7 @@ class variant_reset_accumulator(ManagerTermBase):
         variant_context: str = "assembly_variants",
         report: bool = False,
         monitor_exclude_terms: list[str] | tuple[str, ...] = (),
+        policy_paths: tuple[str, ...] = ("policy",),
     ):
         if env_ids is None or isinstance(env_ids, slice):
             env_ids = torch.arange(env.num_envs, device=env.device)[env_ids if env_ids is not None else slice(None)]
@@ -101,10 +106,12 @@ class variant_reset_accumulator(ManagerTermBase):
                 raise RuntimeError("variant_reset_accumulator requires reset_term during precollection.")
             self._precollect(env, reset_term)
 
+        n_slots = self.state_data.shape[0]
         if self.success_monitor is None:
-            n_slots = self.state_data.shape[0]
+            # Store outcomes per (policy, reset slot) and share the physical reset bank.
+            n_trials = n_slots * len(self.policy_paths)
             monitor_cfg = self._success_monitor_cfg
-            self.success_monitor = instantiate(monitor_cfg, 1, n_slots, env.device)
+            self.success_monitor = instantiate(monitor_cfg, 1, n_trials, env.device)
             self.monitor_success_rate = self.success_monitor.success_rate
 
         progress = env.termination_manager.get_term_cfg("progress_context").func
@@ -119,7 +126,8 @@ class variant_reset_accumulator(ManagerTermBase):
         if monitor_ids.numel() > 0:
             monitor_ids = monitor_ids[self.sampled_slots[monitor_ids] >= 0]
         if monitor_ids.numel() > 0:
-            self.success_monitor.success_update(self.sampled_slots[monitor_ids], progress.is_success[monitor_ids])
+            trial_idx = self.sampled_slots[monitor_ids] + n_slots * self.sampled_paths[monitor_ids]
+            self.success_monitor.success_update(trial_idx, progress.is_success[monitor_ids])
 
         log: dict[str, float] = {}
         if report:
@@ -130,7 +138,13 @@ class variant_reset_accumulator(ManagerTermBase):
             if self._sampler is None:
                 self._sampler = instantiate(self._sampling_cfg, self.monitor_success_rate)
 
-            probs, slot_idx = self._sample_marginally_balanced(len(env_ids))
+            probs, trial_idx = self._sample_marginally_balanced(len(env_ids))
+            slot_idx = trial_idx % n_slots
+            self.sampled_paths[env_ids] = trial_idx // n_slots
+            if report and len(self.policy_paths) > 1:
+                path_probs = probs.reshape(-1, n_slots).sum(dim=1)
+                for name, probability in zip(self.policy_paths, path_probs.unbind(0), strict=True):
+                    log[f"Metrics/reset_{name}_sgs_probability"] = probability
             self.sampled_slots[env_ids] = slot_idx
             self.sampled_cells[env_ids] = self.state_cell_indices[slot_idx]
             reset_state.set_reset_state(env, self.state_data[slot_idx], env_ids, self.reset_assets, is_relative=True)
@@ -256,7 +270,8 @@ class variant_reset_accumulator(ManagerTermBase):
         """Balance label and asset marginals without flattening their joint curriculum."""
         probabilities = self._sampler.probabilities()
         raw_cell_probabilities = probabilities.new_zeros(self._num_cells)
-        raw_cell_probabilities.scatter_add_(0, self.state_cell_indices, probabilities)
+        per_path = probabilities.view(-1, self.state_cell_indices.numel())
+        raw_cell_probabilities.scatter_add_(0, self.state_cell_indices, per_path.sum(dim=0))
         cell_probabilities = raw_cell_probabilities.view_as(self.cell_probabilities).clone()
         tiny = torch.finfo(cell_probabilities.dtype).tiny
         for _ in range(4):
@@ -270,12 +285,14 @@ class variant_reset_accumulator(ManagerTermBase):
 
         self.cell_probabilities.copy_(cell_probabilities)
         cell_scale = cell_probabilities.flatten().div_(raw_cell_probabilities.clamp_min(tiny))
-        probabilities.mul_(cell_scale[self.state_cell_indices]).div_(probabilities.sum())
+        per_path.mul_(cell_scale[self.state_cell_indices])
+        probabilities.div_(probabilities.sum())
         return probabilities, self._sampler.sample(probabilities, num_samples)
 
     def _update_cell_success_rate(self) -> None:
-        successes = self.success_monitor.success_buf.sum(dim=1)
-        episodes = self.success_monitor.success_size.to(successes.dtype)
+        n_slots = self.state_cell_indices.numel()
+        successes = self.success_monitor.success_buf.sum(dim=1).reshape(-1, n_slots).sum(dim=0)
+        episodes = self.success_monitor.success_size.to(successes.dtype).reshape(-1, n_slots).sum(dim=0)
         cell_successes = successes.new_zeros(self._num_cells).scatter_add_(0, self.state_cell_indices, successes)
         cell_episodes = episodes.new_zeros(self._num_cells).scatter_add_(0, self.state_cell_indices, episodes)
         rates = cell_successes / cell_episodes.clamp_min(1.0)

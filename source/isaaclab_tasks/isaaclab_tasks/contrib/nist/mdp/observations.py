@@ -358,3 +358,9 @@ class asset_link_velocity_in_root_asset_frame(ManagerTermBase):
             device=self.device,
         )
         return self._output_torch
+
+
+def reset_policy_branch(env: ManagerBasedEnv) -> torch.Tensor:
+    """Expose the reset bank's chosen episode controller as training metadata."""
+    bank = env.event_manager.get_term_cfg("reset_strategies").func
+    return bank.sampled_paths[:, None].bool()
