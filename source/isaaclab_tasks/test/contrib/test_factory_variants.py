@@ -401,6 +401,22 @@ def test_static_and_variant_event_compositions_remain_distinct() -> None:
     assert static.sim.render_interval == 1
     assert variant.sim.render_interval == variant.decimation
 
+    resets = variant.events.reset_strategies.params["reset_term"].params["terms"]["reset_strategies"].params["terms"]
+    recovery = resets["start_near_assembled"].params["terms"]
+    grasped = resets["grasped_near_assembled"].params["terms"]
+    # Recovery retains loose grasps and misalignment on both sides of the entry.
+    recovery_pose = recovery["reset_held_asset"].params
+    assert recovery_pose["assembly_fraction_range"][0] < 1.0 < recovery_pose["assembly_fraction_range"][1]
+    assert not recovery_pose.get("align_entry_yaw", False)
+    assert recovery_pose["pose_noise"].yaw[0] < 0.0 < recovery_pose["pose_noise"].yaw[1]
+    assert recovery["grasp_held_asset"].params.get("flexible_angle", True)
+    assert not any(term.func is factory_events.settle_variant_grasp for term in recovery.values())
+    # Stable grasps have a separate bank label and alone require the physical hold check.
+    assert grasped["reset_held_asset"].params["assembly_fraction_range"][0] >= 1.0
+    assert grasped["reset_held_asset"].params["align_entry_yaw"]
+    assert not grasped["grasp_held_asset"].params["flexible_angle"]
+    assert any(term.func is factory_events.settle_variant_grasp for term in grasped.values())
+
     # The shared profile owns the corrected path; the catalog must not rewrite it by asset name.
     catalog_source = inspect.getsource(factory_variants)
     assert 'name.startswith("gear_mesh_")' not in catalog_source
