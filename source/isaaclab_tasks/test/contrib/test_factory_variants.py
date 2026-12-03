@@ -1869,7 +1869,7 @@ def test_collection_covers_cells_and_filters_invalid_states(monkeypatch, capsys,
         }
     )
     if targeted:
-        cfg.params.update(state_tag_targets={"grasp": 4}, state_tag_target_attempts=8)
+        cfg.params["state_cell_target_attempts"] = 24
     env = SimpleNamespace(
         device="cpu",
         num_envs=num_envs,
@@ -1884,9 +1884,9 @@ def test_collection_covers_cells_and_filters_invalid_states(monkeypatch, capsys,
     assert accumulator.state_data.isfinite().all()
     assert (accumulator.state_data[:, 0].remainder(100) > 1).all()
     if targeted:
-        assert counts[2] >= 4
+        assert (counts[:3] >= 9).all()
         assert counts[3] == 1
-        assert "grasp target shortfalls: b 1/4" in capsys.readouterr().out
+        assert "grasp target shortfalls: b 1/9" in capsys.readouterr().out
     else:
         assert counts.max() - counts.min() > 1
     assert not accumulator.precollecting_phase

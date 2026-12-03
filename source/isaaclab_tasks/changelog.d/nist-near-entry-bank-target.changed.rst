@@ -1,2 +1,2 @@
-* Prioritized collecting 24 distinct near-assembly states per object, within a bounded proposal budget,
-  and reported objects that fell short.
+* Prioritized an equal share of distinct reset states for every reset type and object, within a bounded proposal
+  budget, and reported cells that fell short.

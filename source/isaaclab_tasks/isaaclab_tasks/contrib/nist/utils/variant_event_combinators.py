@@ -29,10 +29,11 @@ class variant_reset_accumulator(ManagerTermBase):
     """Accumulate validated reset states into a shared state table and sample from it.
 
     During the pre-collection phase, reset states are generated and validated
-    against acceptance conditions until the table is full. Optional
-    ``state_tag_targets`` prioritize distinct states for each object under the
-    named reset labels, up to ``state_tag_target_attempts`` extra proposals per
-    cell. The remaining slots are filled by the usual sparse-cell weighting.
+    against acceptance conditions until the table is full. When
+    ``state_cell_target_attempts`` is positive, every reset-label and object cell
+    gets the same target derived from bank capacity. Spend at most that many
+    prioritized proposals per cell collecting distinct states, then fill any
+    remaining slots from other valid candidates, favoring sparse cells.
     After pre-collection, every call samples from the finalized table.
 
     All envs share a single table of validated states stored in
@@ -91,8 +92,7 @@ class variant_reset_accumulator(ManagerTermBase):
         variant_context: str = "assembly_variants",
         report: bool = False,
         monitor_exclude_terms: list[str] | tuple[str, ...] = (),
-        state_tag_targets: dict[str, int] | None = None,
-        state_tag_target_attempts: int = 4096,
+        state_cell_target_attempts: int = 0,
     ):
         if env_ids is None or isinstance(env_ids, slice):
             env_ids = torch.arange(env.num_envs, device=env.device)[env_ids if env_ids is not None else slice(None)]
@@ -182,16 +182,10 @@ class variant_reset_accumulator(ManagerTermBase):
         self.cell_probabilities = torch.full_like(self.cell_success_rate, torch.nan)
 
         capacity = self.state_data.shape[0]
-        requested = self.cfg.params.get("state_tag_targets") or {}
-        target_attempts = self.cfg.params.get("state_tag_target_attempts", 4096)
-        targets = torch.tensor([requested.get(tag, 1) for tag in self.state_tag_names], device=env.device)
-        targets = targets.repeat_interleave(self._num_variants)
-        targeted_cells = targets > 1
-        # Smaller banks still reserve at least one slot for every cell.
-        targeted_count = int(targeted_cells.sum())
-        if targeted_count:
-            targets = targets.clamp_max(1 + (capacity - self._num_cells) // targeted_count)
-        attempts_left = torch.full_like(targets, target_attempts)
+        target_attempts = self.cfg.params.get("state_cell_target_attempts", 0)
+        balance_slots = target_attempts > 0
+        cell_target = capacity // self._num_cells if balance_slots else 1
+        attempts_left = torch.full((self._num_cells,), target_attempts, device=env.device, dtype=torch.long)
         all_env_ids = torch.arange(env.num_envs, device=env.device)
         all_tag_indices = tag_choice.term_samples
         state_size = 0
@@ -200,7 +194,7 @@ class variant_reset_accumulator(ManagerTermBase):
         while state_size < capacity:
             counts = torch.bincount(self.state_cell_indices[:state_size], minlength=self._num_cells)
             missing_cells = (counts == 0).nonzero().flatten()
-            priority_cells = ((counts < targets) & (attempts_left > 0)).nonzero().flatten()
+            priority_cells = ((counts < cell_target) & (attempts_left > 0)).nonzero().flatten()
             targeting = missing_cells.numel() == 0 and priority_cells.numel() > 0
             env_ids = all_env_ids
             if missing_cells.numel() or targeting:
@@ -231,18 +225,22 @@ class variant_reset_accumulator(ManagerTermBase):
             tags = all_tag_indices[valid_env_ids].long()
             variant_ids = self._variant_ids[valid_env_ids].long()
             cells = tags * self._num_variants + variant_ids
-            if targeted_count:
-                keep = self._distinct_target_states(states, cells, targeted_cells, state_size)
+            if balance_slots and cells.numel():
+                keep = self._distinct_states(states, cells, state_size)
                 states, cells = states[keep], cells[keep]
-            if missing_cells.numel() or targeting:
+            prioritize_leftovers = balance_slots and len(cells) > capacity - state_size
+            if missing_cells.numel() or targeting or prioritize_leftovers:
                 order = torch.argsort(cells, stable=True)
                 sorted_cells = cells[order]
-                target_counts = targets if targeting else torch.ones_like(targets)
                 within_cell = torch.arange(len(cells), device=env.device) - torch.searchsorted(
                     sorted_cells, sorted_cells
                 )
-                keep = within_cell < (target_counts - counts)[sorted_cells]
-                states, cells = states[order[keep]], sorted_cells[keep]
+                occupancy = counts[sorted_cells] + within_cell
+                if missing_cells.numel() or targeting:
+                    order = order[occupancy < (cell_target if targeting else 1)]
+                else:
+                    order = order[torch.argsort(occupancy, stable=True)]
+                states, cells = states[order], cells[order]
 
             if cells.numel() == 0:
                 if targeting:
@@ -279,40 +277,31 @@ class variant_reset_accumulator(ManagerTermBase):
             f"[reset_accumulator] joint cells: {int((counts > 0).sum())}/{self._num_cells}, "
             f"states per populated cell: {int(populated_counts.min())}-{int(populated_counts.max())}"
         )
-        for tag, target in requested.items():
-            if tag not in self.state_tag_names:
-                continue
-            tag_index = self.state_tag_names.index(tag)
-            per_variant = counts.view(-1, self._num_variants)[tag_index].tolist()
-            shortfall = [
-                f"{name} {count}/{target}"
-                for name, count in zip(self.variant_names, per_variant, strict=True)
-                if count < target
-            ]
-            if shortfall:
-                print(f"[reset_accumulator] {tag} target shortfalls: {', '.join(shortfall)}")
+        if balance_slots:
+            print(f"[reset_accumulator] distinct states target: {cell_target} per cell")
+            for tag, per_variant in zip(
+                self.state_tag_names, counts.view(-1, self._num_variants).tolist(), strict=True
+            ):
+                shortfall = [
+                    f"{name} {count}/{cell_target}"
+                    for name, count in zip(self.variant_names, per_variant, strict=True)
+                    if count < cell_target
+                ]
+                if shortfall:
+                    print(f"[reset_accumulator] {tag} target shortfalls: {', '.join(shortfall)}")
         del self.cfg.params["reset_term"]
         self.precollecting_phase = False
 
-    def _distinct_target_states(
-        self, states: torch.Tensor, cells: torch.Tensor, targeted_cells: torch.Tensor, state_size: int
-    ) -> torch.Tensor:
-        """Keep the first exact state per targeted cell across the saved and proposed rows."""
-        keep = torch.ones_like(cells, dtype=torch.bool)
-        proposed = targeted_cells[cells].nonzero().flatten()
-        if not proposed.numel():
-            return keep
-        saved_cells = self.state_cell_indices[:state_size]
-        saved = targeted_cells[saved_cells]
-        values = torch.cat((self.state_data[:state_size][saved], states[proposed]))
-        labels = torch.cat((saved_cells[saved], cells[proposed])).to(values.dtype)
+    def _distinct_states(self, states: torch.Tensor, cells: torch.Tensor, state_size: int) -> torch.Tensor:
+        """Keep the first exact state per cell across the saved and proposed rows."""
+        values = torch.cat((self.state_data[:state_size], states))
+        labels = torch.cat((self.state_cell_indices[:state_size], cells)).to(values.dtype)
         rows = torch.cat((labels[:, None], values), dim=1)
         unique, inverse = torch.unique(rows, dim=0, return_inverse=True)
         indices = torch.arange(len(rows), device=rows.device)
         first = torch.full((len(unique),), len(rows), device=rows.device, dtype=torch.long)
         first.scatter_reduce_(0, inverse, indices, reduce="amin")
-        keep[proposed] = first[inverse[-len(proposed) :]] == indices[-len(proposed) :]
-        return keep
+        return first[inverse[state_size:]] == indices[state_size:]
 
     def _sample_marginally_balanced(self, num_samples: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Balance label and asset marginals without flattening their joint curriculum."""
