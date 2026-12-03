@@ -153,6 +153,7 @@ START_ASSEMBLED = EventTerm(
 START_NEAR_ASSEMBLED = START_ASSEMBLED.copy()
 START_NEAR_ASSEMBLED.params["terms"]["reset_held_asset"].params.update(
     assembly_fraction_range=(1.0, 1.1),
+    align_entry_yaw=True,
     pose_noise=UniformPoseNoiseCfg(
         x=(-0.002, 0.002),
         y=(-0.002, 0.002),

@@ -115,6 +115,7 @@ def reset_variant_held_asset_on_fixed_asset(
     pose_noise: UniformPoseNoiseCfg | None = None,
     debug_term: bool = False,
     variant_context: str = "assembly_variants",
+    align_entry_yaw: bool = False,
 ):
     """Seat the held asset somewhere along the assembly path of the fixed asset.
 
@@ -130,10 +131,13 @@ def reset_variant_held_asset_on_fixed_asset(
         pose_noise: Extra uniform pose noise on top of the sampled path pose, in the fixed asset
             frame — position [m] and euler angles [rad]. ``None`` places exactly on the path. The
             profile's own per-segment ``start_sampler`` still applies; this stacks on top of it.
+        align_entry_yaw: Preserve the sampled profile yaw for keyed variants. Their tilt noise
+            is applied in the insertion frame so the equivalent entry yaw is retained.
         debug_term: Sweep the fraction range back and forth, rendering each step, instead of
             drawing one sample. Development aid only.
     """
     variants = assembly_variant_context(env, variant_context)
+    keyed = variants.keyed_entry[variants.variant_ids[env_ids].long()] if align_entry_yaw else None
     noise = None
     if pose_noise is not None:
         noise = _POSE_NOISE_CACHE.get(id(pose_noise))
@@ -150,9 +154,12 @@ def reset_variant_held_asset_on_fixed_asset(
         if noise is not None:
             # Same convention as the profile's own start samplers: the align point is displaced in
             # the fixed asset frame and the part is tilted about that displaced point.
-            noise_pos, noise_quat = noise(len(env_ids), env.device)
+            noise_pos, noise_quat = noise(len(env_ids), env.device, preserve_yaw=keyed)
             pos_offset = pos_offset + noise_pos
-            quat_offset = math_utils.quat_mul(noise_quat, quat_offset)
+            noisy_quat = math_utils.quat_mul(noise_quat, quat_offset)
+            if keyed is not None:
+                noisy_quat = torch.where(keyed[:, None], math_utils.quat_mul(quat_offset, noise_quat), noisy_quat)
+            quat_offset = noisy_quat
         fixed_root_pos_w = wp.to_torch(fixed_asset.data.root_pos_w)
         fixed_root_quat_w = wp.to_torch(fixed_asset.data.root_quat_w)
         pos, quat = math_utils.combine_frame_transforms(

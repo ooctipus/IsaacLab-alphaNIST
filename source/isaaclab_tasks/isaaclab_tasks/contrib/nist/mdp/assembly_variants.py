@@ -249,6 +249,7 @@ class AssemblyVariantContext(ManagerTermBase):
         self._grasp_diameters = torch.tensor(
             [variant.held_grasp_diameter for variant in ASSEMBLY_VARIANTS], device=env.device
         )
+        self.keyed_entry = torch.tensor([variant.keyed_entry for variant in ASSEMBLY_VARIANTS], device=env.device)
         self._profiles = tuple(
             AssemblyProfile(
                 variant.profile.replace(
