@@ -200,7 +200,7 @@ GRASPED_NEAR_ASSEMBLED.params["terms"]["settle_grasp"] = EventTerm(
     func=settle_variant_grasp,
     mode="reset",
     params={
-        "robot_cfg": SceneEntityCfg("robot", joint_names=GripperJointNamesCfg(), body_names=EndEffectorBodyCfg()),
+        "robot_cfg": SceneEntityCfg("robot", joint_names=GripperJointNamesCfg()),
         "reset_assets": RESET_ASSETS,
     },
 )

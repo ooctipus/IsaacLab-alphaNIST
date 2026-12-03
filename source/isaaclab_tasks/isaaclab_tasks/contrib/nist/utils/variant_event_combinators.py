@@ -226,7 +226,15 @@ class variant_reset_accumulator(ManagerTermBase):
             variant_ids = self._variant_ids[valid_env_ids].long()
             cells = tags * self._num_variants + variant_ids
             if balance_slots and cells.numel():
-                keep = self._distinct_states(states, cells, state_size)
+                # Keep the first exact state per cell across saved and proposed rows.
+                values = torch.cat((self.state_data[:state_size], states))
+                labels = torch.cat((self.state_cell_indices[:state_size], cells)).to(values.dtype)
+                rows = torch.cat((labels[:, None], values), dim=1)
+                unique, inverse = torch.unique(rows, dim=0, return_inverse=True)
+                indices = torch.arange(len(rows), device=env.device)
+                first = torch.full((len(unique),), len(rows), device=env.device, dtype=torch.long)
+                first.scatter_reduce_(0, inverse, indices, reduce="amin")
+                keep = first[inverse[state_size:]] == indices[state_size:]
                 states, cells = states[keep], cells[keep]
             prioritize_leftovers = balance_slots and len(cells) > capacity - state_size
             if missing_cells.numel() or targeting or prioritize_leftovers:
@@ -291,17 +299,6 @@ class variant_reset_accumulator(ManagerTermBase):
                     print(f"[reset_accumulator] {tag} target shortfalls: {', '.join(shortfall)}")
         del self.cfg.params["reset_term"]
         self.precollecting_phase = False
-
-    def _distinct_states(self, states: torch.Tensor, cells: torch.Tensor, state_size: int) -> torch.Tensor:
-        """Keep the first exact state per cell across the saved and proposed rows."""
-        values = torch.cat((self.state_data[:state_size], states))
-        labels = torch.cat((self.state_cell_indices[:state_size], cells)).to(values.dtype)
-        rows = torch.cat((labels[:, None], values), dim=1)
-        unique, inverse = torch.unique(rows, dim=0, return_inverse=True)
-        indices = torch.arange(len(rows), device=rows.device)
-        first = torch.full((len(unique),), len(rows), device=rows.device, dtype=torch.long)
-        first.scatter_reduce_(0, inverse, indices, reduce="amin")
-        return first[inverse[state_size:]] == indices[state_size:]
 
     def _sample_marginally_balanced(self, num_samples: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Balance label and asset marginals without flattening their joint curriculum."""
