@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Generator
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -24,6 +25,8 @@ from ..assembly_profile_cfg import UniformPoseNoiseCfg
 from ..assembly_variants import ASSEMBLY_VARIANT_NAMES
 from ..utils import reset_state
 from .assembly_variants import assembly_variant_context
+from .grasp import bilateral_target_contact
+from .terminations import solver_reset_required
 
 if TYPE_CHECKING:
     from isaaclab.assets import Articulation, RigidObject
@@ -116,6 +119,7 @@ def reset_variant_held_asset_on_fixed_asset(
     pose_noise: UniformPoseNoiseCfg | None = None,
     debug_term: bool = False,
     variant_context: str = "assembly_variants",
+    align_entry_yaw: bool = False,
 ):
     """Seat the held asset somewhere along the assembly path of the fixed asset.
 
@@ -131,10 +135,13 @@ def reset_variant_held_asset_on_fixed_asset(
         pose_noise: Extra uniform pose noise on top of the sampled path pose, in the fixed asset
             frame — position [m] and euler angles [rad]. ``None`` places exactly on the path. The
             profile's own per-segment ``start_sampler`` still applies; this stacks on top of it.
+        align_entry_yaw: Preserve the sampled profile yaw for keyed variants. Their tilt noise
+            is applied in the insertion frame so the equivalent entry yaw is retained.
         debug_term: Sweep the fraction range back and forth, rendering each step, instead of
             drawing one sample. Development aid only.
     """
     variants = assembly_variant_context(env, variant_context)
+    keyed = variants.keyed_entry[variants.variant_ids[env_ids].long()] if align_entry_yaw else None
     noise = None
     if pose_noise is not None:
         noise = _POSE_NOISE_CACHE.get(id(pose_noise))
@@ -151,9 +158,12 @@ def reset_variant_held_asset_on_fixed_asset(
         if noise is not None:
             # Same convention as the profile's own start samplers: the align point is displaced in
             # the fixed asset frame and the part is tilted about that displaced point.
-            noise_pos, noise_quat = noise(len(env_ids), env.device)
+            noise_pos, noise_quat = noise(len(env_ids), env.device, preserve_yaw=keyed)
             pos_offset = pos_offset + noise_pos
-            quat_offset = math_utils.quat_mul(noise_quat, quat_offset)
+            noisy_quat = math_utils.quat_mul(noise_quat, quat_offset)
+            if keyed is not None:
+                noisy_quat = torch.where(keyed[:, None], math_utils.quat_mul(quat_offset, noise_quat), noisy_quat)
+            quat_offset = noisy_quat
         fixed_root_pos_w = wp.to_torch(fixed_asset.data.root_pos_w)
         fixed_root_quat_w = wp.to_torch(fixed_asset.data.root_quat_w)
         pos, quat = math_utils.combine_frame_transforms(
@@ -290,8 +300,13 @@ def grasp_variant_held_asset(
     gripper_grasp_offset: Offset,
     flexible_angle: bool = True,
     gripper_kinematics: ParallelGripperKinematicsCfg | None = None,
+    pad_window_xz: tuple[tuple[float, float], tuple[float, float]] | None = None,
 ) -> None:
-    """Fit the jaws around the sampled part, including its actual orientation and lateral offset."""
+    """Fit the jaws around the sampled part in the gripper frame.
+
+    A pad window supplies x and z bounds [m] of the swept fingers. The symmetric
+    opening clears the widest point inside it, including lateral offset.
+    """
     robot: Articulation = env.scene[robot_cfg.name]
     collision = collision_cfg.func
     held = collision.asset
@@ -302,7 +317,15 @@ def grasp_variant_held_asset(
     )
     points = collision.local_pts[held.mesh_variant_ids.torch[env_ids].long(), 0]
     points = math_utils.transform_points(points, held_pos, held_quat)
-    aperture = points[:, :, 1].abs().amax(dim=1, keepdim=True) * 1.05
+    half_widths = points[..., 1].abs()
+    aperture = half_widths.amax(dim=1, keepdim=True)
+    if pad_window_xz is not None:
+        (x_min, x_max), (z_min, z_max) = pad_window_xz
+        x, z = points[..., 0], points[..., 2]
+        in_window = (x >= x_min) & (x <= x_max) & (z >= z_min) & (z <= z_max)
+        pad_aperture = half_widths.masked_fill(~in_window, 0.0).amax(dim=1, keepdim=True)
+        aperture = torch.where(in_window.any(dim=1, keepdim=True), pad_aperture, aperture)
+    aperture *= 1.05
     limits = robot.data.joint_pos_limits.torch[env_ids][:, robot_cfg.joint_ids]
     if gripper_kinematics is not None and gripper_kinematics.link_length:
         # Convert every linked joint limit into the driven joint's coordinates before fitting the jaws.
@@ -325,6 +348,105 @@ def grasp_variant_held_asset(
         )
 
     robot.write_joint_position_to_sim(joint_pos, robot_cfg.joint_ids, env_ids)  # type: ignore
+
+
+class settle_variant_grasp(ManagerTermBase):
+    """Close the Franka and bank only grasps that hold the insertion point near its sampled start.
+
+    Physics advances every world. Save the scene first, restore it afterwards, and
+    retain the settled robot and part state only for accepted candidates.
+    """
+
+    def __init__(self, cfg: EventTermCfg, env: ManagerBasedRLEnv) -> None:
+        super().__init__(cfg, env)
+        self.is_valid = torch.zeros(env.num_envs, device=env.device, dtype=torch.bool)
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        env_ids: torch.Tensor,
+        robot_cfg: SceneEntityCfg,
+        reset_assets: list[str],
+        collision_cfg: CollisionAnalyzerCfg,
+    ) -> None:
+        # The pad window estimates the opening. Check the rest of the gripper
+        # and scene geometry before closing around the candidate.
+        self.is_valid[env_ids] = False
+        env_ids = env_ids[collision_cfg.func(env, env_ids)]
+        if not env_ids.numel():
+            return
+        robot: Articulation = env.scene[robot_cfg.name]
+        held: RigidObject = env.scene["held_asset"]
+        fixture_contact = env.scene["assembly_contact"]
+        variants = assembly_variant_context(env)
+        all_ids = torch.arange(env.num_envs, device=env.device)
+        original = reset_state.get_reset_state(env, all_ids, reset_assets)
+        targets = robot.actuators.target_command
+        original_target = targets.position.torch[env_ids].clone()
+        close_target = robot.data.joint_pos.torch[env_ids].clone()
+        close_target[:, robot_cfg.joint_ids] = 0.0
+        settled_assets = [robot_cfg.name, "held_asset"]
+
+        point_b = variants.held_alignment_point_near_entry(env_ids)
+        start_quat = held.data.root_quat_w.torch[env_ids]
+        start_yaw = math_utils.euler_xyz_from_quat(start_quat)[2]
+        start_point = held.data.root_pos_w.torch[env_ids] + math_utils.quat_apply(start_quat, point_b)
+        keyed = variants.keyed_entry[variants.variant_ids[env_ids].long()]
+        keyed_ids = env_ids[keyed]
+        valid = torch.ones(len(env_ids), device=env.device, dtype=torch.bool)
+        previous_contact = torch.zeros_like(valid)
+
+        # Support the part while the jaws close, then verify the grasp under gravity.
+        close_steps = math.ceil(0.5 / env.step_dt)
+        settle_steps = close_steps + math.ceil(0.4 / env.step_dt)
+        substeps = 1 if env.sim.physics_manager.handles_decimation() else env.cfg.decimation
+        targets.set_position_index(value=close_target, env_ids=env_ids)
+        try:
+            gravity = torch.tensor(env.sim.cfg.gravity, device=env.device)
+            support_force = -held.data.body_mass.torch[env_ids, :, None] * gravity
+            for step in range(settle_steps):
+                for _ in range(substeps):
+                    if step < close_steps:
+                        # Support the part during closure so it cannot drop before the
+                        # jaws arrive. Settling runs under full gravity.
+                        held.instantaneous_wrench_composer.add_forces_and_torques_index(
+                            forces=support_force, env_ids=env_ids, is_global=True
+                        )
+                    env.scene.write_data_to_sim()
+                    env.sim.step(render=False)
+                env.scene.update(dt=env.step_dt)
+
+                quat = held.data.root_quat_w.torch[env_ids]
+                tip = held.data.root_pos_w.torch[env_ids] + math_utils.quat_apply(quat, point_b)
+                valid &= (tip - start_point).norm(dim=-1) <= 0.005
+                valid &= ~solver_reset_required(env)[env_ids]
+                yaw = math_utils.euler_xyz_from_quat(quat)[2]
+                yaw_drift = math_utils.wrap_to_pi(yaw - start_yaw).abs()
+                valid &= ~keyed | (yaw_drift <= math.radians(1.0))
+                if step >= close_steps:
+                    contact_forces = fixture_contact.data.force_matrix_w.torch[env_ids]
+                    supported = contact_forces.norm(dim=-1).flatten(1).amax(dim=1) > 0.05
+                    valid &= ~supported
+                    contact = bilateral_target_contact(env, 0.05, env_ids)
+                    if step == settle_steps - 1:
+                        valid &= previous_contact & contact
+                        if keyed_ids.numel():
+                            # Validate the banked heading against the entry as well as the sampled start.
+                            valid[keyed] &= variants.held_entry_yaw_error(keyed_ids) <= math.radians(1.0)
+                    previous_contact = contact
+
+            self.is_valid[env_ids] = valid & previous_contact
+            accepted_ids = env_ids[self.is_valid[env_ids]]
+            settled = reset_state.get_reset_state(env, accepted_ids, settled_assets, is_relative=True)
+        finally:
+            reset_state.set_reset_state(env, original, all_ids, reset_assets, select_variants=False)
+            targets.set_position_index(value=original_target, env_ids=env_ids)
+            env.scene.write_data_to_sim()
+
+        if accepted_ids.numel():
+            reset_state.set_reset_state(
+                env, settled, accepted_ids, settled_assets, is_relative=True, select_variants=False
+            )
 
 
 class reset_variant_end_effector_around_asset(ManagerTermBase):
@@ -378,6 +500,7 @@ class reset_variant_end_effector_around_asset(ManagerTermBase):
         robot_ik_cfg: SceneEntityCfg,
         robot_ik_body_offset: Offset,
         upright_gripper: bool = False,
+        match_free_yaw: bool = False,
         ik_iterations: tuple[int, int] = (5, 10),
         pose_tolerance: tuple[float, float] | None = None,
         variant_context: str = "assembly_variants",
@@ -395,6 +518,7 @@ class reset_variant_end_effector_around_asset(ManagerTermBase):
             robot_ik_body_offset: Grasp frame of the gripper relative to that body.
             upright_gripper: Keep only the keypoint's yaw, so the sample is taken about a frame
                 that is upright in the robot root frame rather than tilted with the asset.
+            match_free_yaw: Use the nearest wrist yaw for round parts with a free axial grasp.
             ik_iterations: ``(lo, hi)`` range the per-env iteration count is drawn from. Each
                 iteration takes a quarter step, so the residual shrinks by ~0.75 per iteration.
             pose_tolerance: ``(position [m], orientation [rad])`` residual above which the solve is
@@ -413,7 +537,9 @@ class reset_variant_end_effector_around_asset(ManagerTermBase):
                 self.robot.data.body_link_quat_w.torch[env_ids, self.body_id],
                 self.robot_ik_body_offset.quat_t(env.device).expand(len(env_ids), -1),
             )
-            fixed_keypoint_pos_w, fixed_keypoint_quat_w = self.variants.closest_grasp_middle(gripper_quat_w, env_ids)
+            fixed_keypoint_pos_w, fixed_keypoint_quat_w = self.variants.closest_grasp_middle(
+                gripper_quat_w, env_ids, match_free_yaw=match_free_yaw
+            )
         grasp_reference_quat_w = fixed_keypoint_quat_w
         if upright_gripper:
             grasp_reference_quat_b = math_utils.quat_mul(math_utils.quat_inv(robot_root_quat_w), grasp_reference_quat_w)

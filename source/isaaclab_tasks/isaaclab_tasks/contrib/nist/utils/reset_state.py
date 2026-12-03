@@ -42,8 +42,16 @@ def get_reset_state(env, env_ids: Tensor, reset_assets: Sequence[str], is_relati
     return torch.cat(states, dim=-1)
 
 
-def set_reset_state(env, states: Tensor, env_ids: Tensor, reset_assets: Sequence[str], is_relative: bool = False):
-    """Split ``states`` by scene asset and write reset-state slices."""
+def set_reset_state(
+    env,
+    states: Tensor,
+    env_ids: Tensor,
+    reset_assets: Sequence[str],
+    is_relative: bool = False,
+    *,
+    select_variants: bool = True,
+):
+    """Write reset-state slices, optionally keeping the existing meshes and randomized properties."""
     offset = 0
     for name, articulation in env.scene._articulations.items():
         if name in reset_assets:
@@ -64,8 +72,9 @@ def set_reset_state(env, states: Tensor, env_ids: Tensor, reset_assets: Sequence
     for name, rigid_object in env.scene._rigid_objects.items():
         if name in reset_assets:
             if rigid_object.num_mesh_variants > 1:
-                variant_ids = states[:, offset].to(dtype=torch.int32)
-                rigid_object.write_mesh_variant_to_sim(variant_ids, env_ids)
+                if select_variants:
+                    variant_ids = states[:, offset].to(dtype=torch.int32)
+                    rigid_object.write_mesh_variant_to_sim(variant_ids, env_ids)
                 offset += 1
             root_state = states[:, offset : offset + 13]
             if is_relative:

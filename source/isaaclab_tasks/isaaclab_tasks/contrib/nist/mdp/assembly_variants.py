@@ -20,13 +20,14 @@ from ..assembly_keypoints import KeyPointCfg, SymmetryOffsets
 from ..assembly_profile import AssemblyProfile
 from ..assembly_profile_cfg import DiscreteYawCfg
 from ..assembly_variants import ASSEMBLY_VARIANT_NAMES, ASSEMBLY_VARIANTS
+from ..factory_presets import HeldAssetTipCfg
 
 if TYPE_CHECKING:
     from isaaclab.assets import Articulation, RigidObject
     from isaaclab.envs import ManagerBasedRLEnv
 
 
-_OFFSET_NAMES = ("board", "fixed_tip", "held_align", "held_grasp_point", "held_grasp_middle", "assembled")
+_OFFSET_NAMES = ("board", "fixed_tip", "held_align", "held_grasp_point", "held_grasp_middle", "assembled", "entry")
 _RANGE_NAMES = ("grasped", "grasped_centered")
 _AXES = ("x", "y", "z", "roll", "pitch", "yaw")
 
@@ -218,6 +219,8 @@ class AssemblyVariantContext(ManagerTermBase):
                 raise ValueError(f"{name!s} mesh bank does not match the assembly catalog.")
 
         offsets = []
+        # The BNC profile enters at a different yaw from the seated fixed tip.
+        entry_frames = HeldAssetTipCfg()
         for variant in ASSEMBLY_VARIANTS:
             offsets.append(
                 [
@@ -227,6 +230,7 @@ class AssemblyVariantContext(ManagerTermBase):
                     variant.held_grasp_point.pose,
                     variant.held_grasp_middle.pose,
                     AssemblyProfile(variant.profile).assembled_offset.pose,
+                    getattr(entry_frames, variant.name).pose,
                 ]
             )
         self._offsets = torch.tensor(offsets, device=env.device)
@@ -249,6 +253,7 @@ class AssemblyVariantContext(ManagerTermBase):
         self._grasp_diameters = torch.tensor(
             [variant.held_grasp_diameter for variant in ASSEMBLY_VARIANTS], device=env.device
         )
+        self.keyed_entry = torch.tensor([variant.keyed_entry for variant in ASSEMBLY_VARIANTS], device=env.device)
         self._profiles = tuple(
             AssemblyProfile(
                 variant.profile.replace(
@@ -370,6 +375,9 @@ class AssemblyVariantContext(ManagerTermBase):
         assembled = self._offsets[:, _OFFSET_NAMES.index("assembled")]
         radii = [variant.insertion_keypoint.frame_radius for variant in ASSEMBLY_VARIANTS]
         self.insertion_geometry = pack_insertion_geometry(insertion, assembled, tip, axes, modes, radii, device)
+        self._free_grasp_yaw = torch.tensor(
+            [mode == 2 and axis == (0.0, 0.0, 1.0) for mode, axis in zip(modes, axes, strict=True)], device=device
+        )
         self._keypoint_tables = {}
         for name, groups in keypoints.items():
             width = max(len(group) for group in groups)
@@ -397,11 +405,32 @@ class AssemblyVariantContext(ManagerTermBase):
         )
         return self.insertion_progress_torch[:, :3], self.insertion_progress_torch[:, 3]
 
+    def held_alignment_point_near_entry(self, env_ids: torch.Tensor) -> torch.Tensor:
+        """Return the local insertion point on the held part nearest the fixture entry."""
+        candidates = self._keypoint_tables["held_align"][0][self._rows(env_ids), :, :3]
+        tip, _ = self.apply("fixed_tip", self.fixed_asset, env_ids)
+        tip_local = math_utils.quat_apply_inverse(
+            self.held_asset.data.root_quat_w.torch[env_ids], tip - self.held_asset.data.root_pos_w.torch[env_ids]
+        )
+        nearest = (candidates - tip_local[:, None]).square().sum(dim=-1).argmin(dim=1)
+        return candidates[torch.arange(len(env_ids), device=env_ids.device), nearest]
+
+    def held_entry_yaw_error(self, env_ids: torch.Tensor) -> torch.Tensor:
+        """Return the smallest yaw error [rad] across equivalent keyed insertion frames."""
+        keypoint_quat = self._keypoint_tables["held_align"][0][self._rows(env_ids), :, 3:]
+        held_quat = self.held_asset.data.root_quat_w.torch[env_ids]
+        _, entry_quat = self.apply("entry", self.fixed_asset, env_ids)
+        in_entry = math_utils.quat_mul(math_utils.quat_inv(entry_quat), held_quat)
+        relative = math_utils.quat_mul(in_entry[:, None].expand_as(keypoint_quat), keypoint_quat)
+        yaw = math_utils.euler_xyz_from_quat(relative.reshape(-1, 4))[2]
+        return yaw.abs().reshape(relative.shape[:2]).amin(dim=1)
+
     def closest_grasp_middle(
-        self, reference_quat: torch.Tensor, env_ids: torch.Tensor
+        self, reference_quat: torch.Tensor, env_ids: torch.Tensor, *, match_free_yaw: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Choose the grasp frame requiring the least rotation from the current gripper."""
-        candidates = self._keypoint_tables["held_grasp_middle"][0][self._rows(env_ids)]
+        variants = self._rows(env_ids)
+        candidates = self._keypoint_tables["held_grasp_middle"][0][variants]
         pos, quat = self.held_asset.data.root_pos_w.torch[env_ids], self.held_asset.data.root_quat_w.torch[env_ids]
         pos, quat = math_utils.combine_frame_transforms(
             pos[:, None].expand_as(candidates[..., :3]),
@@ -409,6 +438,15 @@ class AssemblyVariantContext(ManagerTermBase):
             candidates[..., :3],
             candidates[..., 3:],
         )
+        if match_free_yaw:
+            # The projected twist about a round part's axis aligns the jaws
+            # without changing the part or the approach direction.
+            relative = math_utils.quat_mul(math_utils.quat_inv(quat), reference_quat[:, None].expand_as(quat))
+            twist = torch.cat((torch.zeros_like(relative[..., :2]), relative[..., 2:]), dim=-1)
+            norm = twist.norm(dim=-1, keepdim=True)
+            aligned = math_utils.quat_mul(quat, twist / norm.clamp_min(1e-6))
+            use_twist = self._free_grasp_yaw[variants, None, None] & (norm > 1e-6)
+            quat = torch.where(use_twist, aligned, quat)
         rows = torch.arange(len(env_ids), device=pos.device)
         best = (quat * reference_quat[:, None]).sum(dim=-1).abs().argmax(dim=1)
         return pos[rows, best], quat[rows, best]

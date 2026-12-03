@@ -91,12 +91,17 @@ class UniformPoseNoise:
     def __init__(self, cfg: UniformPoseNoiseCfg):
         self.cfg = cfg
 
-    def __call__(self, num_envs: int, device: str | torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    def __call__(
+        self, num_envs: int, device: str | torch.device, *, preserve_yaw: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Sample pose noise, optionally removing yaw for selected rows."""
         ranges = torch.tensor(
             [self.cfg.x, self.cfg.y, self.cfg.z, self.cfg.roll, self.cfg.pitch, self.cfg.yaw],
             device=device,
         )
         samples = math_utils.sample_uniform(ranges[:, 0], ranges[:, 1], (num_envs, 6), device=device)
+        if preserve_yaw is not None:
+            samples[:, 5].masked_fill_(preserve_yaw, 0.0)
         pos = samples[:, :3]
         quat = math_utils.quat_from_euler_xyz(samples[:, 3], samples[:, 4], samples[:, 5])
         return pos, quat

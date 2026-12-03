@@ -291,6 +291,14 @@ def test_symmetric_insertion_uses_equivalent_keypoints_and_shared_success() -> N
         else:
             torch.testing.assert_close(observation, reference, atol=1e-6, rtol=0)
 
+    # The bayonet must start a quarter-turn away from its seated heading.
+    bnc_env = torch.tensor([bnc_id])
+    for yaw_deg, expected_deg in ((0.0, 90.0), (90.0, 0.0), (95.0, 5.0), (270.0, 0.0)):
+        yaw = torch.deg2rad(torch.tensor([yaw_deg]))
+        twist = math_utils.quat_from_euler_xyz(torch.zeros_like(yaw), torch.zeros_like(yaw), yaw)
+        held_quat[bnc_env] = math_utils.quat_mul(assembled_quat[bnc_env], twist)
+        assert torch.rad2deg(context.held_entry_yaw_error(bnc_env)).item() == pytest.approx(expected_deg, abs=0.002)
+
     # The reset generator samples both BNC yaw choices at the same assembled tip.
     sample_ids = torch.full((256,), bnc_id, dtype=torch.long)
     target_pos = assembled_pos[bnc_id].expand(256, -1)
@@ -449,6 +457,22 @@ def test_static_and_variant_event_compositions_remain_distinct() -> None:
     assert variant.events.variant_properties.mode == "reset"
     assert static.sim.render_interval == 1
     assert variant.sim.render_interval == variant.decimation
+
+    resets = variant.events.reset_strategies.params["reset_term"].params["terms"]["reset_strategies"].params["terms"]
+    recovery = resets["start_near_assembled"].params["terms"]
+    grasped = resets["grasped_near_assembled"].params["terms"]
+    # Recovery retains loose grasps and misalignment on both sides of the entry.
+    recovery_pose = recovery["reset_held_asset"].params
+    assert recovery_pose["assembly_fraction_range"][0] < 1.0 < recovery_pose["assembly_fraction_range"][1]
+    assert not recovery_pose.get("align_entry_yaw", False)
+    assert recovery_pose["pose_noise"].yaw[0] < 0.0 < recovery_pose["pose_noise"].yaw[1]
+    assert recovery["grasp_held_asset"].params.get("flexible_angle", True)
+    assert not any(term.func is factory_events.settle_variant_grasp for term in recovery.values())
+    # Stable grasps have a separate bank label and alone require the physical hold check.
+    assert grasped["reset_held_asset"].params["assembly_fraction_range"][0] >= 1.0
+    assert grasped["reset_held_asset"].params["align_entry_yaw"]
+    assert not grasped["grasp_held_asset"].params["flexible_angle"]
+    assert any(term.func is factory_events.settle_variant_grasp for term in grasped.values())
 
     # The shared profile owns the corrected path; the catalog must not rewrite it by asset name.
     catalog_source = inspect.getsource(factory_variants)
@@ -1282,6 +1306,7 @@ def test_accumulator_reports_adaptive_cell_probabilities(empty_margin: bool) -> 
     accumulator.num_modes = 1
     accumulator.prediction_std_weight = 0.0
     accumulator.state_probability = None
+    accumulator.policy_std = None
     accumulator.state_cell_indices = torch.arange(6).repeat_interleave(4)
     if empty_margin:
         accumulator.state_cell_indices %= 3
@@ -1738,6 +1763,8 @@ def test_grasp_reset_fits_shifted_rotated_geometry_within_joint_limits(linked: b
     points = torch.cartesian_prod(
         torch.tensor([-0.01, 0.01]), torch.tensor([-0.002, 0.002]), torch.tensor([-0.015, 0.015])
     )
+    # A narrow shaft crosses the pad window. Its wider end lies outside the window.
+    points = torch.cat((points, torch.tensor([[0.004, -0.002, 0.0], [0.004, 0.002, 0.0]])))
     collision = SimpleNamespace(func=SimpleNamespace(asset=held, local_pts=points[None, None]))
     env = SimpleNamespace(device="cpu", scene={"robot": robot})
     ids = torch.tensor([2, 0, 1])
@@ -1773,6 +1800,38 @@ def test_grasp_reset_fits_shifted_rotated_geometry_within_joint_limits(linked: b
             assert torch.all(measured >= expected - 1e-6)
         else:
             torch.testing.assert_close(measured, expected, atol=1e-6, rtol=0)
+
+    pad_window = ((-0.00875, 0.00875), (-0.0049, 0.0116))
+    factory_events.grasp_variant_held_asset(
+        env,
+        ids,
+        cfg,
+        collision,
+        grasp_offset,
+        flexible_angle=False,
+        pad_window_xz=pad_window,
+        gripper_kinematics=kinematics,
+    )
+    pad_expected = expected.clone()
+    pad_expected[2] = 0.0042
+    positions = written[-1][0]
+    measured = 0.009 + 0.058 * positions[:, 0].sin() if linked else positions
+    torch.testing.assert_close(measured, pad_expected, atol=1e-6, rtol=0)
+
+    empty_window = ((0.2, 0.3), (-0.0049, 0.0116))
+    factory_events.grasp_variant_held_asset(
+        env,
+        ids,
+        cfg,
+        collision,
+        grasp_offset,
+        flexible_angle=False,
+        pad_window_xz=empty_window,
+        gripper_kinematics=kinematics,
+    )
+    positions = written[-1][0]
+    measured = 0.009 + 0.058 * positions[:, 0].sin() if linked else positions
+    torch.testing.assert_close(measured, expected, atol=1e-6, rtol=0)
 
 
 @wp.kernel
@@ -2029,8 +2088,9 @@ def test_success_tolerance_ablation_preserves_orientation_and_asset_rules(monkey
         torch.testing.assert_close(env.extras["successes"], expected)
 
 
-def test_collection_covers_cells_and_filters_invalid_states(monkeypatch) -> None:
-    """Coverage collection retains only valid finite states and covers every cell."""
+@pytest.mark.parametrize("targeted", [False, True])
+def test_collection_covers_cells_and_filters_invalid_states(monkeypatch, capsys, targeted: bool) -> None:
+    """Collect valid coverage and report when repeated states cannot fill a target."""
     torch.manual_seed(123)
     num_envs = 16
     variants = SimpleNamespace(variant_names=("a", "b"), variant_ids=torch.zeros(num_envs, dtype=torch.int32))
@@ -2047,6 +2107,9 @@ def test_collection_covers_cells_and_filters_invalid_states(monkeypatch) -> None
         step += 1
         choice.term_samples.copy_(choice._next_samples)
         states[:, 0] = step * 100 + torch.arange(num_envs)
+        if targeted:
+            # Asset B produces the same valid grasp every time.
+            states[(choice.term_samples == 1) & (variants.variant_ids == 1), 0] = 102
         states[1, 0] = float("nan")
 
     reset.terms = {"reset_strategies": SimpleNamespace(func=choice)}
@@ -2063,6 +2126,8 @@ def test_collection_covers_cells_and_filters_invalid_states(monkeypatch) -> None
             "success_monitor_cfg": SuccessMonitorCfg(),
         }
     )
+    if targeted:
+        cfg.params["state_cell_target_attempts"] = 24
     env = SimpleNamespace(
         device="cpu",
         num_envs=num_envs,
@@ -2076,7 +2141,12 @@ def test_collection_covers_cells_and_filters_invalid_states(monkeypatch) -> None
     assert counts.sum() == 39 and counts.min() > 0
     assert accumulator.state_data.isfinite().all()
     assert (accumulator.state_data[:, 0].remainder(100) > 1).all()
-    assert counts.max() - counts.min() > 1
+    if targeted:
+        assert (counts[:3] >= 9).all()
+        assert counts[3] == 1
+        assert "grasp target shortfalls: b 1/9" in capsys.readouterr().out
+    else:
+        assert counts.max() - counts.min() > 1
     assert not accumulator.precollecting_phase
     assert "reset_term" not in cfg.params
 
