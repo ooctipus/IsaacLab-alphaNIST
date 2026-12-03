@@ -502,6 +502,7 @@ class reset_variant_end_effector_around_asset(ManagerTermBase):
         robot_ik_cfg: SceneEntityCfg,
         robot_ik_body_offset: Offset,
         upright_gripper: bool = False,
+        match_free_yaw: bool = False,
         ik_iterations: tuple[int, int] = (5, 10),
         pose_tolerance: tuple[float, float] | None = None,
         variant_context: str = "assembly_variants",
@@ -519,6 +520,7 @@ class reset_variant_end_effector_around_asset(ManagerTermBase):
             robot_ik_body_offset: Grasp frame of the gripper relative to that body.
             upright_gripper: Keep only the keypoint's yaw, so the sample is taken about a frame
                 that is upright in the robot root frame rather than tilted with the asset.
+            match_free_yaw: Use the nearest wrist yaw for round parts with a free axial grasp.
             ik_iterations: ``(lo, hi)`` range the per-env iteration count is drawn from. Each
                 iteration takes a quarter step, so the residual shrinks by ~0.75 per iteration.
             pose_tolerance: ``(position [m], orientation [rad])`` residual above which the solve is
@@ -537,7 +539,9 @@ class reset_variant_end_effector_around_asset(ManagerTermBase):
                 self.robot.data.body_link_quat_w.torch[env_ids, self.body_id],
                 self.robot_ik_body_offset.quat_t(env.device).expand(len(env_ids), -1),
             )
-            fixed_keypoint_pos_w, fixed_keypoint_quat_w = self.variants.closest_grasp_middle(gripper_quat_w, env_ids)
+            fixed_keypoint_pos_w, fixed_keypoint_quat_w = self.variants.closest_grasp_middle(
+                gripper_quat_w, env_ids, match_free_yaw=match_free_yaw
+            )
         grasp_reference_quat_w = fixed_keypoint_quat_w
         if upright_gripper:
             grasp_reference_quat_b = math_utils.quat_mul(math_utils.quat_inv(robot_root_quat_w), grasp_reference_quat_w)

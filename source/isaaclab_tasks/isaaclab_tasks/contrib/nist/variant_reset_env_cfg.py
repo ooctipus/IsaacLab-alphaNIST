@@ -183,6 +183,7 @@ START_NEAR_ASSEMBLED.params["terms"]["reset_end_effector"].params.update(
         "yaw": (-0.15, 0.15),
     },
     ik_iterations=(45, 55),
+    match_free_yaw=True,
 )
 START_NEAR_ASSEMBLED.params["terms"]["settle_grasp"] = EventTerm(
     func=settle_variant_grasp,

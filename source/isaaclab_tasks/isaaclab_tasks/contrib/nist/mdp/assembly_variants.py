@@ -371,6 +371,9 @@ class AssemblyVariantContext(ManagerTermBase):
         assembled = self._offsets[:, _OFFSET_NAMES.index("assembled")]
         radii = [variant.insertion_keypoint.frame_radius for variant in ASSEMBLY_VARIANTS]
         self.insertion_geometry = pack_insertion_geometry(insertion, assembled, tip, axes, modes, radii, device)
+        self._free_grasp_yaw = torch.tensor(
+            [mode == 2 and axis == (0.0, 0.0, 1.0) for mode, axis in zip(modes, axes, strict=True)], device=device
+        )
         self._keypoint_tables = {}
         for name, groups in keypoints.items():
             width = max(len(group) for group in groups)
@@ -409,10 +412,11 @@ class AssemblyVariantContext(ManagerTermBase):
         return candidates[torch.arange(len(env_ids), device=env_ids.device), nearest]
 
     def closest_grasp_middle(
-        self, reference_quat: torch.Tensor, env_ids: torch.Tensor
+        self, reference_quat: torch.Tensor, env_ids: torch.Tensor, *, match_free_yaw: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Choose the grasp frame requiring the least rotation from the current gripper."""
-        candidates = self._keypoint_tables["held_grasp_middle"][0][self._rows(env_ids)]
+        variants = self._rows(env_ids)
+        candidates = self._keypoint_tables["held_grasp_middle"][0][variants]
         pos, quat = self.held_asset.data.root_pos_w.torch[env_ids], self.held_asset.data.root_quat_w.torch[env_ids]
         pos, quat = math_utils.combine_frame_transforms(
             pos[:, None].expand_as(candidates[..., :3]),
@@ -420,6 +424,15 @@ class AssemblyVariantContext(ManagerTermBase):
             candidates[..., :3],
             candidates[..., 3:],
         )
+        if match_free_yaw:
+            # The projected twist about a round part's axis aligns the jaws
+            # without changing the part or the approach direction.
+            relative = math_utils.quat_mul(math_utils.quat_inv(quat), reference_quat[:, None].expand_as(quat))
+            twist = torch.cat((torch.zeros_like(relative[..., :2]), relative[..., 2:]), dim=-1)
+            norm = twist.norm(dim=-1, keepdim=True)
+            aligned = math_utils.quat_mul(quat, twist / norm.clamp_min(1e-6))
+            use_twist = self._free_grasp_yaw[variants, None, None] & (norm > 1e-6)
+            quat = torch.where(use_twist, aligned, quat)
         rows = torch.arange(len(env_ids), device=pos.device)
         best = (quat * reference_quat[:, None]).sum(dim=-1).abs().argmax(dim=1)
         return pos[rows, best], quat[rows, best]
