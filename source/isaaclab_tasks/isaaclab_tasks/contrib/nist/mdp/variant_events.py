@@ -377,6 +377,7 @@ class settle_variant_grasp(ManagerTermBase):
         start_yaw = math_utils.euler_xyz_from_quat(start_quat)[2]
         start_point = held.data.root_pos_w.torch[env_ids] + math_utils.quat_apply(start_quat, point_b)
         keyed = variants.keyed_entry[variants.variant_ids[env_ids].long()]
+        keyed_ids = env_ids[keyed]
         valid = torch.ones(len(env_ids), device=env.device, dtype=torch.bool)
         previous_contact = torch.zeros_like(valid)
 
@@ -423,6 +424,9 @@ class settle_variant_grasp(ManagerTermBase):
                     contact = bilateral_target_contact(env, 0.05, env_ids)
                     if step == hold_start - 1:
                         valid &= previous_contact & contact
+                        if keyed_ids.numel():
+                            # Validate the banked heading against the entry as well as the sampled start.
+                            valid[keyed] &= variants.held_entry_yaw_error(keyed_ids) <= math.radians(1.0)
                         grasp_point = point_in_hand
                         # Verify the state that will be loaded from the bank.
                         candidate = reset_state.get_reset_state(env, env_ids, settled_assets, is_relative=True)

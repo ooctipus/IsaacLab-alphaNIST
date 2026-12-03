@@ -20,13 +20,14 @@ from ..assembly_keypoints import KeyPointCfg, SymmetryOffsets
 from ..assembly_profile import AssemblyProfile
 from ..assembly_profile_cfg import DiscreteYawCfg
 from ..assembly_variants import ASSEMBLY_VARIANT_NAMES, ASSEMBLY_VARIANTS
+from ..factory_presets import HeldAssetTipCfg
 
 if TYPE_CHECKING:
     from isaaclab.assets import Articulation, RigidObject
     from isaaclab.envs import ManagerBasedRLEnv
 
 
-_OFFSET_NAMES = ("board", "fixed_tip", "held_align", "held_grasp_point", "held_grasp_middle", "assembled")
+_OFFSET_NAMES = ("board", "fixed_tip", "held_align", "held_grasp_point", "held_grasp_middle", "assembled", "entry")
 _RANGE_NAMES = ("grasped", "grasped_centered")
 _AXES = ("x", "y", "z", "roll", "pitch", "yaw")
 
@@ -218,6 +219,8 @@ class AssemblyVariantContext(ManagerTermBase):
                 raise ValueError(f"{name!s} mesh bank does not match the assembly catalog.")
 
         offsets = []
+        # The BNC profile enters at a different yaw from the seated fixed tip.
+        entry_frames = HeldAssetTipCfg()
         for variant in ASSEMBLY_VARIANTS:
             offsets.append(
                 [
@@ -227,6 +230,7 @@ class AssemblyVariantContext(ManagerTermBase):
                     variant.held_grasp_point.pose,
                     variant.held_grasp_middle.pose,
                     AssemblyProfile(variant.profile).assembled_offset.pose,
+                    getattr(entry_frames, variant.name).pose,
                 ]
             )
         self._offsets = torch.tensor(offsets, device=env.device)
@@ -410,6 +414,16 @@ class AssemblyVariantContext(ManagerTermBase):
         )
         nearest = (candidates - tip_local[:, None]).square().sum(dim=-1).argmin(dim=1)
         return candidates[torch.arange(len(env_ids), device=env_ids.device), nearest]
+
+    def held_entry_yaw_error(self, env_ids: torch.Tensor) -> torch.Tensor:
+        """Return the smallest yaw error [rad] across equivalent keyed insertion frames."""
+        keypoint_quat = self._keypoint_tables["held_align"][0][self._rows(env_ids), :, 3:]
+        held_quat = self.held_asset.data.root_quat_w.torch[env_ids]
+        _, entry_quat = self.apply("entry", self.fixed_asset, env_ids)
+        in_entry = math_utils.quat_mul(math_utils.quat_inv(entry_quat), held_quat)
+        relative = math_utils.quat_mul(in_entry[:, None].expand_as(keypoint_quat), keypoint_quat)
+        yaw = math_utils.euler_xyz_from_quat(relative.reshape(-1, 4))[2]
+        return yaw.abs().reshape(relative.shape[:2]).amin(dim=1)
 
     def closest_grasp_middle(
         self, reference_quat: torch.Tensor, env_ids: torch.Tensor, *, match_free_yaw: bool = False

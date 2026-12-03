@@ -292,6 +292,14 @@ def test_symmetric_insertion_uses_equivalent_keypoints_and_shared_success() -> N
         else:
             torch.testing.assert_close(observation, reference, atol=1e-6, rtol=0)
 
+    # The bayonet must start a quarter-turn away from its seated heading.
+    bnc_env = torch.tensor([bnc_id])
+    for yaw_deg, expected_deg in ((0.0, 90.0), (90.0, 0.0), (95.0, 5.0), (270.0, 0.0)):
+        yaw = torch.deg2rad(torch.tensor([yaw_deg]))
+        twist = math_utils.quat_from_euler_xyz(torch.zeros_like(yaw), torch.zeros_like(yaw), yaw)
+        held_quat[bnc_env] = math_utils.quat_mul(assembled_quat[bnc_env], twist)
+        assert torch.rad2deg(context.held_entry_yaw_error(bnc_env)).item() == pytest.approx(expected_deg, abs=0.002)
+
     # The reset generator samples both BNC yaw choices at the same assembled tip.
     sample_ids = torch.full((256,), bnc_id, dtype=torch.long)
     target_pos = assembled_pos[bnc_id].expand(256, -1)
@@ -1822,8 +1830,9 @@ def test_success_tolerance_ablation_preserves_orientation_and_asset_rules(monkey
         torch.testing.assert_close(env.extras["successes"], expected)
 
 
-def test_collection_covers_cells_and_filters_invalid_states(monkeypatch) -> None:
-    """Coverage collection retains only valid finite states and covers every cell."""
+@pytest.mark.parametrize("targeted", [False, True])
+def test_collection_covers_cells_and_filters_invalid_states(monkeypatch, capsys, targeted: bool) -> None:
+    """Collect valid coverage and report when repeated states cannot fill a target."""
     torch.manual_seed(123)
     num_envs = 16
     variants = SimpleNamespace(variant_names=("a", "b"), variant_ids=torch.zeros(num_envs, dtype=torch.int32))
@@ -1840,6 +1849,9 @@ def test_collection_covers_cells_and_filters_invalid_states(monkeypatch) -> None
         step += 1
         choice.term_samples.copy_(choice._next_samples)
         states[:, 0] = step * 100 + torch.arange(num_envs)
+        if targeted:
+            # Asset B produces the same valid grasp every time.
+            states[(choice.term_samples == 1) & (variants.variant_ids == 1), 0] = 102
         states[1, 0] = float("nan")
 
     reset.terms = {"reset_strategies": SimpleNamespace(func=choice)}
@@ -1856,6 +1868,8 @@ def test_collection_covers_cells_and_filters_invalid_states(monkeypatch) -> None
             "success_monitor_cfg": SuccessMonitorCfg(),
         }
     )
+    if targeted:
+        cfg.params.update(state_tag_targets={"grasp": 4}, state_tag_target_attempts=8)
     env = SimpleNamespace(
         device="cpu",
         num_envs=num_envs,
@@ -1869,6 +1883,11 @@ def test_collection_covers_cells_and_filters_invalid_states(monkeypatch) -> None
     assert counts.sum() == 39 and counts.min() > 0
     assert accumulator.state_data.isfinite().all()
     assert (accumulator.state_data[:, 0].remainder(100) > 1).all()
-    assert counts.max() - counts.min() > 1
+    if targeted:
+        assert counts[2] >= 4
+        assert counts[3] == 1
+        assert "grasp target shortfalls: b 1/4" in capsys.readouterr().out
+    else:
+        assert counts.max() - counts.min() > 1
     assert not accumulator.precollecting_phase
     assert "reset_term" not in cfg.params

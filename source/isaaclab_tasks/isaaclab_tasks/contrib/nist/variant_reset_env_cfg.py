@@ -379,6 +379,7 @@ VARIANT_ACCUMULATOR_RESET = EventTerm(
             ),
         },
         "state_table_size": 8192,
+        "state_tag_targets": {"start_near_assembled": 24},
         "state_tag_term": "reset_strategies",
         "variant_context": "assembly_variants",
         "success_monitor_cfg": SuccessMonitorCfg(monitored_history_len=50),
