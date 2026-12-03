@@ -381,26 +381,19 @@ class settle_variant_grasp(ManagerTermBase):
         valid = torch.ones(len(env_ids), device=env.device, dtype=torch.bool)
         previous_contact = torch.zeros_like(valid)
 
-        # Allow the jaws to make contact, then require a full second of holding
-        # the closed command (the interval of the 1 Hz training gripper).
+        # Support the part while the jaws close, then verify the grasp under gravity.
         close_steps = math.ceil(0.5 / env.step_dt)
-        hold_start = close_steps + math.ceil(0.4 / env.step_dt)
-        hold_steps = math.ceil(1.0 / env.step_dt)
+        settle_steps = close_steps + math.ceil(0.4 / env.step_dt)
         substeps = 1 if env.sim.physics_manager.handles_decimation() else env.cfg.decimation
         targets.set_position_index(value=close_target, env_ids=env_ids)
         try:
             gravity = torch.tensor(env.sim.cfg.gravity, device=env.device)
             support_force = -held.data.body_mass.torch[env_ids, :, None] * gravity
-            for step in range(hold_start + hold_steps):
+            for step in range(settle_steps):
                 for _ in range(substeps):
-                    if step >= hold_start:
-                        # Match the relative arm action with zero increments.
-                        target = robot.data.joint_pos.torch[env_ids]
-                        target[:, robot_cfg.joint_ids] = 0.0
-                        targets.set_position_index(value=target, env_ids=env_ids)
                     if step < close_steps:
                         # Support the part during closure so it cannot drop before the
-                        # jaws arrive. Every hold step runs under full gravity.
+                        # jaws arrive. Settling runs under full gravity.
                         held.instantaneous_wrench_composer.add_forces_and_torques_index(
                             forces=support_force, env_ids=env_ids, is_global=True
                         )
@@ -416,34 +409,20 @@ class settle_variant_grasp(ManagerTermBase):
                 yaw_drift = math_utils.wrap_to_pi(yaw - start_yaw).abs()
                 valid &= ~keyed | (yaw_drift <= math.radians(1.0))
                 if step >= close_steps:
-                    hand = robot.data.body_link_pose_w.torch[env_ids][:, robot_cfg.body_ids].view(-1, 7)
-                    point_in_hand = math_utils.quat_apply_inverse(hand[:, 3:], tip - hand[:, :3])
                     contact_forces = fixture_contact.data.force_matrix_w.torch[env_ids]
                     supported = contact_forces.norm(dim=-1).flatten(1).amax(dim=1) > 0.05
                     valid &= ~supported
                     contact = bilateral_target_contact(env, 0.05, env_ids)
-                    if step == hold_start - 1:
+                    if step == settle_steps - 1:
                         valid &= previous_contact & contact
                         if keyed_ids.numel():
                             # Validate the banked heading against the entry as well as the sampled start.
                             valid[keyed] &= variants.held_entry_yaw_error(keyed_ids) <= math.radians(1.0)
-                        grasp_point = point_in_hand
-                        # Verify the state that will be loaded from the bank.
-                        candidate = reset_state.get_reset_state(env, env_ids, settled_assets, is_relative=True)
-                        if not valid.any():
-                            break
-                        reset_state.set_reset_state(
-                            env, candidate, env_ids, settled_assets, is_relative=True, select_variants=False
-                        )
-                    elif step >= hold_start:
-                        # The same two-sample release debounce used by grasp fixation.
-                        valid &= previous_contact | contact
-                        valid &= (point_in_hand - grasp_point).norm(dim=-1) <= 0.001
                     previous_contact = contact
 
             self.is_valid[env_ids] = valid & previous_contact
             accepted_ids = env_ids[self.is_valid[env_ids]]
-            settled = candidate[self.is_valid[env_ids]]
+            settled = reset_state.get_reset_state(env, accepted_ids, settled_assets, is_relative=True)
         finally:
             reset_state.set_reset_state(env, original, all_ids, reset_assets, select_variants=False)
             targets.set_position_index(value=original_target, env_ids=env_ids)
