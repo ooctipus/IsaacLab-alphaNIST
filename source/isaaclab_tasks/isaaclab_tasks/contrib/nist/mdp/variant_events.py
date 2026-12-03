@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Generator
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -23,6 +24,8 @@ from ..assembly_profile_cfg import UniformPoseNoiseCfg
 from ..assembly_variants import ASSEMBLY_VARIANT_NAMES
 from ..utils import reset_state
 from .assembly_variants import assembly_variant_context
+from .grasp import bilateral_target_contact
+from .terminations import solver_reset_required
 
 if TYPE_CHECKING:
     from isaaclab.assets import Articulation, RigidObject
@@ -295,8 +298,13 @@ def grasp_variant_held_asset(
     collision_cfg: CollisionAnalyzerCfg,
     gripper_grasp_offset: Offset,
     flexible_angle: bool = True,
+    pad_window_xz: tuple[tuple[float, float], tuple[float, float]] | None = None,
 ) -> None:
-    """Fit the jaws around the sampled part, including its actual orientation and lateral offset."""
+    """Fit the jaws around the sampled part in the gripper frame.
+
+    A pad window supplies x and z bounds [m] of the swept fingers. The symmetric
+    opening clears the widest point inside it, including lateral offset.
+    """
     robot: Articulation = env.scene[robot_cfg.name]
     collision = collision_cfg.func
     held = collision.asset
@@ -307,7 +315,15 @@ def grasp_variant_held_asset(
     )
     points = collision.local_pts[held.mesh_variant_ids.torch[env_ids].long(), 0]
     points = math_utils.transform_points(points, held_pos, held_quat)
-    aperture = points[:, :, 1].abs().amax(dim=1, keepdim=True) * 1.05
+    half_widths = points[..., 1].abs()
+    aperture = half_widths.amax(dim=1, keepdim=True)
+    if pad_window_xz is not None:
+        (x_min, x_max), (z_min, z_max) = pad_window_xz
+        x, z = points[..., 0], points[..., 2]
+        in_window = (x >= x_min) & (x <= x_max) & (z >= z_min) & (z <= z_max)
+        pad_aperture = half_widths.masked_fill(~in_window, 0.0).amax(dim=1, keepdim=True)
+        aperture = torch.where(in_window.any(dim=1, keepdim=True), pad_aperture, aperture)
+    aperture *= 1.05
     limits = robot.data.joint_pos_limits.torch[env_ids][:, robot_cfg.joint_ids]
     minimum = aperture.clamp(min=limits[:, :, 0], max=limits[:, :, 1])
     joint_pos = (
@@ -317,6 +333,122 @@ def grasp_variant_held_asset(
     )
 
     robot.write_joint_position_to_sim(joint_pos, robot_cfg.joint_ids, env_ids)  # type: ignore
+
+
+class settle_variant_grasp(ManagerTermBase):
+    """Close the Franka and bank only grasps that hold the insertion point near its sampled start.
+
+    Physics advances every world. Save the scene first, restore it afterwards, and
+    retain the settled robot and part state only for accepted candidates.
+    """
+
+    def __init__(self, cfg: EventTermCfg, env: ManagerBasedRLEnv) -> None:
+        super().__init__(cfg, env)
+        self.is_valid = torch.zeros(env.num_envs, device=env.device, dtype=torch.bool)
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        env_ids: torch.Tensor,
+        robot_cfg: SceneEntityCfg,
+        reset_assets: list[str],
+        collision_cfg: CollisionAnalyzerCfg,
+    ) -> None:
+        # The pad window estimates the opening. Check the rest of the gripper
+        # and scene geometry before closing around the candidate.
+        self.is_valid[env_ids] = False
+        env_ids = env_ids[collision_cfg.func(env, env_ids)]
+        if not env_ids.numel():
+            return
+        robot: Articulation = env.scene[robot_cfg.name]
+        held: RigidObject = env.scene["held_asset"]
+        fixture_contact = env.scene["assembly_contact"]
+        variants = assembly_variant_context(env)
+        all_ids = torch.arange(env.num_envs, device=env.device)
+        original = reset_state.get_reset_state(env, all_ids, reset_assets)
+        targets = robot.actuators.target_command
+        original_target = targets.position.torch[env_ids].clone()
+        close_target = robot.data.joint_pos.torch[env_ids].clone()
+        close_target[:, robot_cfg.joint_ids] = 0.0
+        settled_assets = [robot_cfg.name, "held_asset"]
+
+        point_b = variants.held_alignment_point_near_entry(env_ids)
+        start_quat = held.data.root_quat_w.torch[env_ids]
+        start_yaw = math_utils.euler_xyz_from_quat(start_quat)[2]
+        start_point = held.data.root_pos_w.torch[env_ids] + math_utils.quat_apply(start_quat, point_b)
+        keyed = variants.keyed_entry[variants.variant_ids[env_ids].long()]
+        valid = torch.ones(len(env_ids), device=env.device, dtype=torch.bool)
+        previous_contact = torch.zeros_like(valid)
+
+        # Allow the jaws to make contact, then require a full second of holding
+        # the closed command (the interval of the 1 Hz training gripper).
+        close_steps = math.ceil(0.5 / env.step_dt)
+        hold_start = close_steps + math.ceil(0.4 / env.step_dt)
+        hold_steps = math.ceil(1.0 / env.step_dt)
+        substeps = 1 if env.sim.physics_manager.handles_decimation() else env.cfg.decimation
+        targets.set_position_index(value=close_target, env_ids=env_ids)
+        try:
+            gravity = torch.tensor(env.sim.cfg.gravity, device=env.device)
+            support_force = -held.data.body_mass.torch[env_ids, :, None] * gravity
+            for step in range(hold_start + hold_steps):
+                for _ in range(substeps):
+                    if step >= hold_start:
+                        # Match the relative arm action with zero increments.
+                        target = robot.data.joint_pos.torch[env_ids]
+                        target[:, robot_cfg.joint_ids] = 0.0
+                        targets.set_position_index(value=target, env_ids=env_ids)
+                    if step < close_steps:
+                        # Support the part during closure so it cannot drop before the
+                        # jaws arrive. Every hold step runs under full gravity.
+                        held.instantaneous_wrench_composer.add_forces_and_torques_index(
+                            forces=support_force, env_ids=env_ids, is_global=True
+                        )
+                    env.scene.write_data_to_sim()
+                    env.sim.step(render=False)
+                env.scene.update(dt=env.step_dt)
+
+                quat = held.data.root_quat_w.torch[env_ids]
+                tip = held.data.root_pos_w.torch[env_ids] + math_utils.quat_apply(quat, point_b)
+                valid &= (tip - start_point).norm(dim=-1) <= 0.005
+                valid &= ~solver_reset_required(env)[env_ids]
+                yaw = math_utils.euler_xyz_from_quat(quat)[2]
+                yaw_drift = math_utils.wrap_to_pi(yaw - start_yaw).abs()
+                valid &= ~keyed | (yaw_drift <= math.radians(1.0))
+                if step >= close_steps:
+                    hand = robot.data.body_link_pose_w.torch[env_ids][:, robot_cfg.body_ids].view(-1, 7)
+                    point_in_hand = math_utils.quat_apply_inverse(hand[:, 3:], tip - hand[:, :3])
+                    contact_forces = fixture_contact.data.force_matrix_w.torch[env_ids]
+                    supported = contact_forces.norm(dim=-1).flatten(1).amax(dim=1) > 0.05
+                    valid &= ~supported
+                    contact = bilateral_target_contact(env, 0.05, env_ids)
+                    if step == hold_start - 1:
+                        valid &= previous_contact & contact
+                        grasp_point = point_in_hand
+                        # Verify the state that will be loaded from the bank.
+                        candidate = reset_state.get_reset_state(env, env_ids, settled_assets, is_relative=True)
+                        if not valid.any():
+                            break
+                        reset_state.set_reset_state(
+                            env, candidate, env_ids, settled_assets, is_relative=True, select_variants=False
+                        )
+                    elif step >= hold_start:
+                        # The same two-sample release debounce used by grasp fixation.
+                        valid &= previous_contact | contact
+                        valid &= (point_in_hand - grasp_point).norm(dim=-1) <= 0.001
+                    previous_contact = contact
+
+            self.is_valid[env_ids] = valid & previous_contact
+            accepted_ids = env_ids[self.is_valid[env_ids]]
+            settled = candidate[self.is_valid[env_ids]]
+        finally:
+            reset_state.set_reset_state(env, original, all_ids, reset_assets, select_variants=False)
+            targets.set_position_index(value=original_target, env_ids=env_ids)
+            env.scene.write_data_to_sim()
+
+        if accepted_ids.numel():
+            reset_state.set_reset_state(
+                env, settled, accepted_ids, settled_assets, is_relative=True, select_variants=False
+            )
 
 
 class reset_variant_end_effector_around_asset(ManagerTermBase):

@@ -73,4 +73,16 @@ class FactoryVariantSceneCfg(InteractiveSceneCfg):
         history_length=0,
         update_period=0.0,
     )
+    left_finger_target_contact = ContactSensorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/.*panda_leftfinger",
+        filter_prim_paths_expr=["{ENV_REGEX_NS}/HeldAsset"],
+        history_length=0,
+        update_period=0.0,
+    )
+    right_finger_target_contact = ContactSensorCfg(
+        prim_path="{ENV_REGEX_NS}/Robot/.*panda_rightfinger",
+        filter_prim_paths_expr=["{ENV_REGEX_NS}/HeldAsset"],
+        history_length=0,
+        update_period=0.0,
+    )
     dome_light = assets.DOMELIGHT_CFG

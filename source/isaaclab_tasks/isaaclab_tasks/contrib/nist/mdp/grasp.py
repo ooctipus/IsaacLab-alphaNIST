@@ -49,16 +49,23 @@ class GraspFixationContext(ManagerTermBase):
 
     def update(self, env: ManagerBasedRLEnv) -> torch.Tensor:
         """Confirm both fingers exceed the target-contact threshold [N]."""
-        contacts = []
-        for name in ("left_finger_target_contact", "right_finger_target_contact"):
-            forces = env.scene[name].data.force_matrix_w.torch
-            contacts.append(forces.norm(dim=-1).flatten(1).amax(dim=1) > self.force_threshold)
-        holding = contacts[0] & contacts[1]
+        holding = bilateral_target_contact(env, self.force_threshold)
         self.grasp_count.copy_(torch.where(holding, self.grasp_count + 1, 0).clamp_max(self.confirmation_steps))
         self.release_count.copy_(torch.where(holding, 0, self.release_count + 1).clamp_max(self.confirmation_steps))
         self.grasped |= self.grasp_count >= self.confirmation_steps
         self.grasped &= self.release_count < self.confirmation_steps
         return self._never_done
+
+
+def bilateral_target_contact(
+    env: ManagerBasedRLEnv, force_threshold: float, env_ids: torch.Tensor | slice = slice(None)
+) -> torch.Tensor:
+    """Check whether both fingers contact the active held part above the threshold [N]."""
+    left = env.scene["left_finger_target_contact"].data.force_matrix_w.torch[env_ids]
+    right = env.scene["right_finger_target_contact"].data.force_matrix_w.torch[env_ids]
+    return (left.norm(dim=-1).flatten(1).amax(dim=1) > force_threshold) & (
+        right.norm(dim=-1).flatten(1).amax(dim=1) > force_threshold
+    )
 
 
 def grasp_fixation_context(env: ManagerBasedRLEnv) -> GraspFixationContext:

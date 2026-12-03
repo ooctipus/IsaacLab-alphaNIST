@@ -15,6 +15,7 @@ from isaaclab_tasks.utils.success_monitor import SuccessMonitorCfg
 from . import mdp
 from .assembly_profile_cfg import UniformPoseNoiseCfg
 from .factory_presets import EndEffectorBodyCfg, GripperGraspOffsetCfg, GripperJointNamesCfg, IKJointNamesCfg
+from .mdp.variant_events import settle_variant_grasp
 from .utils import (
     BetaSamplingStrategyCfg,
     SamplerCfg,
@@ -157,7 +158,7 @@ START_NEAR_ASSEMBLED.params["terms"]["reset_held_asset"].params.update(
     pose_noise=UniformPoseNoiseCfg(
         x=(-0.002, 0.002),
         y=(-0.002, 0.002),
-        z=(0.0, 0.01),
+        z=(0.004, 0.012),
         roll=(-0.3, 0.3),
         pitch=(-0.3, 0.3),
         yaw=(-0.5, 0.5),
@@ -165,7 +166,32 @@ START_NEAR_ASSEMBLED.params["terms"]["reset_held_asset"].params.update(
 )
 # Clear of the hole, the part has nothing under it, so the gripper has to be the thing holding it.
 # The flexible angle would leave it anywhere up to wide open, which drops the part on the first step.
-START_NEAR_ASSEMBLED.params["terms"]["grasp_held_asset"].params["flexible_angle"] = False
+START_NEAR_ASSEMBLED.params["terms"]["grasp_held_asset"].params.update(
+    flexible_angle=False,
+    # Inner pad bounds in the grasp frame, from the Panda finger-pad cubes.
+    pad_window_xz=((-0.00875, 0.00875), (-0.0049, 0.0116)),
+)
+# Center the jaws on the grasp point before closing. The broad wrist noise of
+# START_ASSEMBLED often leaves one or both fingers clear of the grasp surface.
+START_NEAR_ASSEMBLED.params["terms"]["reset_end_effector"].params.update(
+    pose_range_b={
+        "x": (-0.00025, 0.00025),
+        "y": (-0.00025, 0.00025),
+        "z": (-0.002, 0.002),
+        "roll": (-0.015, 0.015),
+        "pitch": (-0.015, 0.015),
+        "yaw": (-0.15, 0.15),
+    },
+    ik_iterations=(45, 55),
+)
+START_NEAR_ASSEMBLED.params["terms"]["settle_grasp"] = EventTerm(
+    func=settle_variant_grasp,
+    mode="reset",
+    params={
+        "robot_cfg": SceneEntityCfg("robot", joint_names=GripperJointNamesCfg(), body_names=EndEffectorBodyCfg()),
+        "reset_assets": RESET_ASSETS,
+    },
+)
 
 start_near_grasped = EventTerm(
     func=mdp.ChainedResetTerms,
@@ -366,12 +392,13 @@ VARIANT_ACCUMULATOR_RESET = EventTerm(
 
 
 # Grasp fitting and acceptance use the same resolved geometry and scene references.
-for _strategy in (
-    VARIANT_ACCUMULATOR_RESET.params["reset_term"].params["terms"]["reset_strategies"].params["terms"].values()
-):
+_strategies = VARIANT_ACCUMULATOR_RESET.params["reset_term"].params["terms"]["reset_strategies"].params["terms"]
+_object_collision = VARIANT_ACCUMULATOR_RESET.params["acceptance_conditions"]["object_collision_free"]
+_strategies["start_near_assembled"].params["terms"]["settle_grasp"].params["collision_cfg"] = _object_collision
+for _strategy in _strategies.values():
     _gripper = _strategy.params["terms"]["grasp_held_asset"].params
-    _gripper["collision_cfg"] = VARIANT_ACCUMULATOR_RESET.params["acceptance_conditions"]["object_collision_free"]
+    _gripper["collision_cfg"] = _object_collision
     _gripper["robot_cfg"].body_names = EndEffectorBodyCfg()
     _gripper["robot_cfg"].preserve_order = True
     _gripper["gripper_grasp_offset"] = GripperGraspOffsetCfg()
-del _strategy, _gripper
+del _strategies, _object_collision, _strategy, _gripper

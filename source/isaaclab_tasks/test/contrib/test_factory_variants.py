@@ -1541,6 +1541,8 @@ def test_grasp_reset_fits_shifted_rotated_geometry_within_joint_limits() -> None
     points = torch.cartesian_prod(
         torch.tensor([-0.01, 0.01]), torch.tensor([-0.002, 0.002]), torch.tensor([-0.015, 0.015])
     )
+    # A narrow shaft crosses the pad window. Its wider end lies outside the window.
+    points = torch.cat((points, torch.tensor([[0.004, -0.002, 0.0], [0.004, 0.002, 0.0]])))
     collision = SimpleNamespace(func=SimpleNamespace(asset=held, local_pts=points[None, None]))
     env = SimpleNamespace(device="cpu", scene={"robot": robot})
     ids = torch.tensor([2, 0, 1])
@@ -1552,6 +1554,19 @@ def test_grasp_reset_fits_shifted_rotated_geometry_within_joint_limits() -> None
     factory_events.grasp_variant_held_asset(env, ids, cfg, collision, grasp_offset, flexible_angle=True)
     assert torch.all(written[1][0] >= expected - 1e-6)
     assert torch.all(written[1][0] <= 0.04)
+
+    pad_window = ((-0.00875, 0.00875), (-0.0049, 0.0116))
+    factory_events.grasp_variant_held_asset(
+        env, ids, cfg, collision, grasp_offset, flexible_angle=False, pad_window_xz=pad_window
+    )
+    pad_expected = torch.tensor([[0.04, 0.04], [0.0084, 0.0084], [0.0042, 0.0042]])
+    torch.testing.assert_close(written[2][0], pad_expected, atol=1e-6, rtol=0)
+
+    empty_window = ((0.2, 0.3), (-0.0049, 0.0116))
+    factory_events.grasp_variant_held_asset(
+        env, ids, cfg, collision, grasp_offset, flexible_angle=False, pad_window_xz=empty_window
+    )
+    torch.testing.assert_close(written[3][0], expected, atol=1e-6, rtol=0)
 
 
 @wp.kernel

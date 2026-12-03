@@ -398,6 +398,16 @@ class AssemblyVariantContext(ManagerTermBase):
         )
         return self.insertion_progress_torch[:, :3], self.insertion_progress_torch[:, 3]
 
+    def held_alignment_point_near_entry(self, env_ids: torch.Tensor) -> torch.Tensor:
+        """Return the local insertion point on the held part nearest the fixture entry."""
+        candidates = self._keypoint_tables["held_align"][0][self._rows(env_ids), :, :3]
+        tip, _ = self.apply("fixed_tip", self.fixed_asset, env_ids)
+        tip_local = math_utils.quat_apply_inverse(
+            self.held_asset.data.root_quat_w.torch[env_ids], tip - self.held_asset.data.root_pos_w.torch[env_ids]
+        )
+        nearest = (candidates - tip_local[:, None]).square().sum(dim=-1).argmin(dim=1)
+        return candidates[torch.arange(len(env_ids), device=env_ids.device), nearest]
+
     def closest_grasp_middle(
         self, reference_quat: torch.Tensor, env_ids: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:

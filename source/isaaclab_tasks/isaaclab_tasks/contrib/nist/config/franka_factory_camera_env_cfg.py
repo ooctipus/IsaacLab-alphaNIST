@@ -16,7 +16,6 @@ from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
-from isaaclab.sensors import ContactSensorCfg
 from isaaclab.sim import DistantLightCfg, DomeLightCfg, PreviewSurfaceCfg, UsdFileCfg
 from isaaclab.utils.configclass import configclass
 
@@ -119,18 +118,6 @@ class FrankaFactoryTrainingSceneCfg(FactoryVariantSceneCfg):
         spawn=_VARIANT_SCENE.table.spawn.replace(
             visual_material=PreviewSurfaceCfg(diffuse_color=(0.36, 0.32, 0.27), roughness=0.8)
         )
-    )
-    left_finger_target_contact = ContactSensorCfg(
-        prim_path="{ENV_REGEX_NS}/Robot/.*panda_leftfinger",
-        filter_prim_paths_expr=["{ENV_REGEX_NS}/HeldAsset"],
-        history_length=0,
-        update_period=0.0,
-    )
-    right_finger_target_contact = ContactSensorCfg(
-        prim_path="{ENV_REGEX_NS}/Robot/.*panda_rightfinger",
-        filter_prim_paths_expr=["{ENV_REGEX_NS}/HeldAsset"],
-        history_length=0,
-        update_period=0.0,
     )
 
 
