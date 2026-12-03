@@ -34,6 +34,9 @@ def cols(names, data, prefix, n):
 
 def main(run_dir):
     sn, s = load_csv(os.path.join(run_dir, "thor", "state_1khz.csv"))
+    if s.shape[0] == 0 or s.shape[1] < 2:
+        print(f"join_run: no 1 kHz log in {run_dir}/thor; skipping")
+        return
     cn, c = load_csv(os.path.join(run_dir, "thor", "command_1khz.csv"))
     _, sent = load_csv(os.path.join(run_dir, "player", "sent.csv"))
     with open(os.path.join(run_dir, "player", "run.json")) as f:

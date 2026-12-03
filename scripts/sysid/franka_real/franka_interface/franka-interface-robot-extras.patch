@@ -1,0 +1,137 @@
+diff -ruN a/include/franka-interface/robot_extras.h b/include/franka-interface/robot_extras.h
+--- a/franka-interface/include/franka-interface/robot_extras.h	1969-12-31 16:00:00.000000000 -0800
++++ b/franka-interface/include/franka-interface/robot_extras.h	2026-11-30 19:10:09.730572164 -0800
+@@ -0,0 +1,83 @@
++#ifndef FRANKA_INTERFACE_ROBOT_EXTRAS_H_
++#define FRANKA_INTERFACE_ROBOT_EXTRAS_H_
++
++// Optional per-robot corrections, read once at startup from a text file:
++//   $FRANKA_EXTRAS_CONF, default /root/franka-interface/robot_extras.conf
++// No file means no change. Keys (one per line, '#' starts a comment):
++//   load_mass <kg>                      payload not in the Desk end-effector config (libfranka setLoad)
++//   load_com <x> <y> <z>                its centre of mass in the flange frame [m]
++//   load_inertia <9 values>             its inertia about the CoM, column major [kg m^2]
++//   torque_bias <7 values>              constant torque added to every joint-impedance command [N m]
++// Fitted by IsaacLab-alphaNIST scripts/sysid/franka_real/payload/fit_payload.py.
++
++#include <array>
++#include <cmath>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++
++struct RobotExtras {
++  bool has_load = false;
++  double load_mass = 0.0;
++  std::array<double, 3> load_com{};
++  std::array<double, 9> load_inertia{};
++  std::array<double, 7> torque_bias{};
++
++  static constexpr double kMaxLoadMass = 1.0;    // kg
++  static constexpr double kMaxLoadOffset = 0.3;  // m from the flange
++  static constexpr double kMaxTorqueBias = 2.0;  // N m
++
++  static const RobotExtras& get() {
++    static const RobotExtras extras = read();
++    return extras;
++  }
++
++ private:
++  static RobotExtras read() {
++    RobotExtras e;
++    const char* env = std::getenv("FRANKA_EXTRAS_CONF");
++    const std::string path = env ? env : "/root/franka-interface/robot_extras.conf";
++    std::ifstream f(path);
++    if (!f) {
++      std::cout << "robot_extras: " << path << " not found, no extra load or torque bias" << std::endl;
++      return e;
++    }
++    std::string line;
++    while (std::getline(f, line)) {
++      std::istringstream s(line.substr(0, line.find('#')));
++      std::string key;
++      if (!(s >> key)) continue;
++      if (key == "load_mass") {
++        s >> e.load_mass;
++        e.has_load = true;
++      } else if (key == "load_com") {
++        for (auto& v : e.load_com) s >> v;
++      } else if (key == "load_inertia") {
++        for (auto& v : e.load_inertia) s >> v;
++      } else if (key == "torque_bias") {
++        for (auto& v : e.torque_bias) s >> v;
++      } else {
++        throw std::runtime_error("robot_extras: unknown key '" + key + "' in " + path);
++      }
++      if (s.fail()) throw std::runtime_error("robot_extras: malformed line '" + line + "' in " + path);
++    }
++    // Refuse implausible values rather than command them.
++    if (e.load_mass < 0.0 || e.load_mass > kMaxLoadMass)
++      throw std::runtime_error("robot_extras: load_mass out of [0, 1] kg");
++    for (double v : e.load_com)
++      if (std::abs(v) > kMaxLoadOffset) throw std::runtime_error("robot_extras: load_com beyond 0.3 m");
++    for (double v : e.torque_bias)
++      if (std::abs(v) > kMaxTorqueBias) throw std::runtime_error("robot_extras: torque_bias beyond 2 N m");
++
++    std::cout << "robot_extras: " << path << ": load " << e.load_mass << " kg at (" << e.load_com[0] << ", "
++              << e.load_com[1] << ", " << e.load_com[2] << ") m, torque_bias [";
++    for (size_t i = 0; i < 7; i++) std::cout << e.torque_bias[i] << (i < 6 ? ", " : "]");
++    std::cout << std::endl;
++    return e;
++  }
++};
++
++#endif  // FRANKA_INTERFACE_ROBOT_EXTRAS_H_
+diff -ruN a/src/feedback_controller/joint_impedance_feedback_controller.cpp b/src/feedback_controller/joint_impedance_feedback_controller.cpp
+--- a/franka-interface/src/feedback_controller/joint_impedance_feedback_controller.cpp	2026-11-30 19:09:51.381700025 -0800
++++ b/franka-interface/src/feedback_controller/joint_impedance_feedback_controller.cpp	2026-11-30 19:10:09.738572108 -0800
+@@ -2,6 +2,7 @@
+ 
+ #include <franka/rate_limiting.h>
+ 
++#include "franka-interface/robot_extras.h"
+ #include "franka-interface/trajectory_generator/joint_trajectory_generator.h"
+ 
+ void JointImpedanceFeedbackController::parse_parameters() {
+@@ -50,10 +51,12 @@
+   // Compute torque command from joint impedance control law.
+   // Note: The answer to our Cartesian pose inverse kinematics is always in state.q_d with one
+   // time step delay.
++  // Constant torque the firmware's gravity model misses (robot_extras.conf); zero without the file.
++  const std::array<double, 7>& torque_bias = RobotExtras::get().torque_bias;
+   std::array<double, 7> tau_d_calculated;
+   for (size_t i = 0; i < 7; i++) {
+     tau_d_calculated[i] = k_gains_[i] * (desired_joints[i] - robot_state.q[i])
+-          - d_gains_[i] * robot_state.dq[i] + coriolis[i];
++          - d_gains_[i] * robot_state.dq[i] + coriolis[i] + torque_bias[i];
+   }
+ 
+   // The following line is only necessary if rate limiting is not activate. If we activated
+diff -ruN a/src/run_loop.cpp b/src/run_loop.cpp
+--- a/franka-interface/src/run_loop.cpp	2026-11-30 19:09:51.068702206 -0800
++++ b/franka-interface/src/run_loop.cpp	2026-11-30 19:10:09.738572108 -0800
+@@ -1,4 +1,5 @@
+ #include "franka-interface/run_loop.h"
++#include "franka-interface/robot_extras.h"
+ 
+ #include <boost/interprocess/managed_shared_memory.hpp>
+ #include <boost/interprocess/sync/scoped_lock.hpp>
+@@ -404,10 +405,11 @@
+ 
+   robot_->robot_.setJointImpedance({{3000, 3000, 3000, 2500, 2500, 2000, 2000}});
+   robot_->robot_.setCartesianImpedance({{3000, 3000, 3000, 300, 300, 300}});
+-  // double m_load = 0.333;
+-  // std::array<double, 3> F_x_Cload{0.05, 0.05, -0.12};
+-  // std::array<double, 9> I_load{1, 0, 0, 0, 1, 0, 0, 0, 1};
+-  // robot_->robot_.setLoad(m_load, F_x_Cload, I_load);
++  // Payload not in the Desk end-effector config (e.g. the wrist camera mount), from robot_extras.conf.
++  const RobotExtras& extras = RobotExtras::get();
++  if (extras.has_load) {
++    robot_->robot_.setLoad(extras.load_mass, extras.load_com, extras.load_inertia);
++  }
+ }
+ 
+ void run_loop::didFinishSkillInMetaSkill(BaseSkill* skill) {

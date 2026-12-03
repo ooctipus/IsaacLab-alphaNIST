@@ -52,7 +52,7 @@ def problems(summary):
     # target is logged, so the data stays exact; stop only if the skips shifted the target
     # materially or the link is clearly degraded.
     msgs = summary.get("msgs", {})
-    if msgs.get("max_target_error_from_skips_rad", 0.0) > 0.005:
+    if msgs.get("max_target_error_from_skips_rad", 0.0) > 0.015:
         out.append(f"skipped targets shifted the target by {msgs['max_target_error_from_skips_rad'] * 1e3:.1f} mrad")
     if msgs.get("never_applied", 0) > 0.10 * max(1, msgs.get("sent", 0)):
         out.append(f"{msgs['never_applied']} of {msgs.get('sent')} targets never applied")

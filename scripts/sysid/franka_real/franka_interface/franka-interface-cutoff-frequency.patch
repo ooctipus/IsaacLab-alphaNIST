@@ -1,0 +1,65 @@
+diff -ruN c/include/franka-interface/robot_extras.h d/include/franka-interface/robot_extras.h
+--- a/franka-interface/include/franka-interface/robot_extras.h	2026-11-30 20:46:33.064814216 -0800
++++ b/franka-interface/include/franka-interface/robot_extras.h	2026-11-30 21:17:34.920059812 -0800
+@@ -10,6 +10,8 @@
+ //   torque_bias <7 values>              constant torque added to every joint-impedance command [N m]
+ //   velocity_cap <7 values>             joint-impedance speed cap [rad/s]: the PD's requested speed (K/D)(q_d - q)
+ //                                       is clipped to this before damping, tau = D (clip(.) - dq); 0 = no cap
++//   cutoff_frequency <Hz>               libfranka torque low-pass cutoff for the impedance skill (default 100;
++//                                       1000 = franka::kMaxCutoffFrequency disables the filter)
+ // Fitted by IsaacLab-alphaNIST scripts/sysid/franka_real/payload/fit_payload.py.
+ 
+ #include <array>
+@@ -28,6 +30,7 @@
+   std::array<double, 9> load_inertia{};
+   std::array<double, 7> torque_bias{};
+   std::array<double, 7> velocity_cap{};  // 0 = no cap on that joint
++  double cutoff_frequency = 100.0;        // franka::kDefaultCutoffFrequency
+ 
+   static constexpr double kMaxLoadMass = 1.0;    // kg
+   static constexpr double kMaxLoadOffset = 0.3;  // m from the flange
+@@ -64,6 +67,8 @@
+         for (auto& v : e.torque_bias) s >> v;
+       } else if (key == "velocity_cap") {
+         for (auto& v : e.velocity_cap) s >> v;
++      } else if (key == "cutoff_frequency") {
++        s >> e.cutoff_frequency;
+       } else {
+         throw std::runtime_error("robot_extras: unknown key '" + key + "' in " + path);
+       }
+@@ -81,13 +86,15 @@
+     for (size_t i = 0; i < 7; i++)
+       if (e.velocity_cap[i] < 0.0 || e.velocity_cap[i] > joint_velocity_limit[i])
+         throw std::runtime_error("robot_extras: velocity_cap must be in [0, Franka joint velocity limit]");
++    if (e.cutoff_frequency < 10.0 || e.cutoff_frequency > 1000.0)
++      throw std::runtime_error("robot_extras: cutoff_frequency must be in [10, 1000] Hz");
+ 
+     std::cout << "robot_extras: " << path << ": load " << e.load_mass << " kg at (" << e.load_com[0] << ", "
+               << e.load_com[1] << ", " << e.load_com[2] << ") m, torque_bias [";
+     for (size_t i = 0; i < 7; i++) std::cout << e.torque_bias[i] << (i < 6 ? ", " : "]");
+     std::cout << ", velocity_cap [";
+     for (size_t i = 0; i < 7; i++) std::cout << e.velocity_cap[i] << (i < 6 ? ", " : "]");
+-    std::cout << std::endl;
++    std::cout << ", cutoff_frequency " << e.cutoff_frequency << " Hz" << std::endl;
+     return e;
+   }
+ };
+diff -ruN c/src/skills/impedance_control_skill.cpp d/src/skills/impedance_control_skill.cpp
+--- a/franka-interface/src/skills/impedance_control_skill.cpp	2026-11-30 21:17:34.572061734 -0800
++++ b/franka-interface/src/skills/impedance_control_skill.cpp	2026-11-30 21:17:34.920059812 -0800
+@@ -6,6 +6,7 @@
+ 
+ #include <cassert>
+ 
++#include "franka-interface/robot_extras.h"
+ #include "franka-interface/robot_state_data.h"
+ #include "franka-interface/run_loop.h"
+ #include "franka-interface/run_loop_shared_memory_handler.h"
+@@ -169,5 +170,6 @@
+     return current_joint_torques_;
+   };
+ 
+-  robot->robot_.control(impedance_control_callback, true);
++  // limit_rate stays on; the torque low-pass cutoff comes from robot_extras.conf (default 100 Hz, as before).
++  robot->robot_.control(impedance_control_callback, true, RobotExtras::get().cutoff_frequency);
+ }

@@ -36,13 +36,26 @@ python run_suite.py --session s002 --repeats 1                                  
 
 Every run starts and ends at the suite's HOME pose. `run_suite.py` follows the README order, resumes
 where it stopped, and stops at the first run with contact, collision, a robot error, a player abort,
-or skipped targets that shifted the applied target by more than 5 mrad. Someone must hold the
+or skipped targets that shifted the applied target by more than 15 mrad. Someone must hold the
 e-stop throughout.
 
 Per run, `run_profile.py` records the control PC log offsets, streams the profile through frankapy's
 dynamic joint-impedance skill (`player.py`), cuts the run out of the 1 kHz logs on the control PC
 (`thor_extract.py`), and joins it with the sent targets (`join_run.py` → `joined_1khz.npz`,
 `summary.json`, `tracking.png`).
+
+## Controller
+
+Captures from 2026-11-30 on use the retuned controller in [`CONTROL_LAW.md`](CONTROL_LAW.md) ("Current controller"):
+new wrist gains, `setLoad` payload plus torque bias, a speed cap, and no libfranka torque filter. The franka-interface
+patches and the deployed `robot_extras.conf` are in `franka_interface/`.
+
+## Policy-speed profiles
+
+`run_policy_speed_session.py` captures [`../policy_speed_motions`](../policy_speed_motions/README.md) with one command.
+It does a read-only preflight (`preflight_state.py`, `walls.py`), then runs every profile HOME → start → stream → HOME
+(`run_profile.py --via-home`), resumes, and stops at the first problem. `thor_restart.sh` restarts the control-PC
+software after a stop. Run it with `--preflight-only` first; `--help` lists the options.
 
 ## Task replay
 

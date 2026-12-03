@@ -1,14 +1,33 @@
 # Franka control law during the real sysid captures
 
+## Current controller (from 2026-11-30)
+
+Each capture's `capture.json` records the gains and the control PC's `robot_extras.conf`.
+
+| | s002 | From 2026-11-30 |
+|---|---|---|
+| `K` (N·m/rad) | 600, 600, 600, 600, 250, 150, 50 | 600, 600, 600, 600, 250, 150, **100** |
+| `D` (N·m·s/rad) | 50, 50, 50, 50, 30, 25, 15 | 50, 50, 50, 50, **8, 7, 6** |
+| PD law | `K e − D dq + c` | `D (clip((K/D) e, ±v_cap) − dq) + c + b` (= `K e − D dq + c + b` below the cap) |
+| `v_cap` (rad/s) | none | 1.75 ×4, 2.1 ×3 (0.8× limits) |
+| `b` (N·m) | none | −0.5665, 1.0629, −0.5095, −0.9260, −0.1338, 0.6143, 0.0634 |
+| `setLoad` | none | 0.4723 kg at (−0.0164, 0.0140, −0.0569) m, flange frame |
+| libfranka low-pass | 100 Hz (torque slew ≤ 386 N·m/s) | off (≤ 1000 N·m/s) |
+
+`e = q_tgt − q`. Everything else is unchanged from the s002 law below. The patches (applied in order) and the conf are in
+`franka_interface/`. Background: PR #58.
+
+## s002 controller (2026-11-19 to 2026-11-30)
+
 This is the controller that produced every arm recording in the `2026-11-19_s002` capture. A simulator
 replay must apply the same law to the same targets for the fitted parameters to describe this robot.
 Values are from the deployed source: franka-interface `c18b96e` plus
 [`franka_interface/franka-interface-sysid-logging.patch`](franka_interface/franka-interface-sysid-logging.patch),
 libfranka 0.9.2, and frankapy `4ba2872d`.
 
-## Arm
+### Arm
 
-### Signal path, every 1 ms (libfranka control callback)
+#### Signal path, every 1 ms (libfranka control callback)
 
 ```
 streamed target (200 Hz, msg_id-tagged)      zero-order hold, no interpolation
@@ -45,7 +64,7 @@ torque with its link-side torque sensors (internal; not modelled here, identify 
 | Control period | 1 ms nominal; gaps logged | 0.1–0.2 % of steps are 2–3 ms apart (lost packets; `control_command_success_rate` ≥ 0.86) |
 | Target update | 200 Hz stream, zero-order hold | Each 1 ms step uses the newest message the controller could read. Targets superseded before a read are skipped; the applied target is logged per step. |
 
-### Gravity compensation and payload
+#### Gravity compensation and payload
 
 Gravity is compensated in the Franka firmware, not by the PD law above. The firmware model includes
 the end effector configured in Desk:
@@ -76,7 +95,7 @@ it in simulation, add the payload to the Hand body and compensate gravity only f
 Other effects that are present and not modelled: USB camera cables strapped to link 7 and hanging off
 the wrist, which load J6/J7 depending on pose; and the firmware torque tracking.
 
-### Timing within one recording
+#### Timing within one recording
 
 1. frankapy `goto_joints` (Franka's internal position controller) moves to the profile's first row, if
    the arm is more than 0.02 rad away. The suite only needed this before the first profile.

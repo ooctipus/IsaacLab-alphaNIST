@@ -1,0 +1,83 @@
+diff -ruN b/include/franka-interface/robot_extras.h c/include/franka-interface/robot_extras.h
+--- a/franka-interface/include/franka-interface/robot_extras.h	2026-11-30 19:10:09.730572164 -0800
++++ b/franka-interface/include/franka-interface/robot_extras.h	2026-11-30 20:46:33.064814216 -0800
+@@ -8,6 +8,8 @@
+ //   load_com <x> <y> <z>                its centre of mass in the flange frame [m]
+ //   load_inertia <9 values>             its inertia about the CoM, column major [kg m^2]
+ //   torque_bias <7 values>              constant torque added to every joint-impedance command [N m]
++//   velocity_cap <7 values>             joint-impedance speed cap [rad/s]: the PD's requested speed (K/D)(q_d - q)
++//                                       is clipped to this before damping, tau = D (clip(.) - dq); 0 = no cap
+ // Fitted by IsaacLab-alphaNIST scripts/sysid/franka_real/payload/fit_payload.py.
+ 
+ #include <array>
+@@ -25,6 +27,7 @@
+   std::array<double, 3> load_com{};
+   std::array<double, 9> load_inertia{};
+   std::array<double, 7> torque_bias{};
++  std::array<double, 7> velocity_cap{};  // 0 = no cap on that joint
+ 
+   static constexpr double kMaxLoadMass = 1.0;    // kg
+   static constexpr double kMaxLoadOffset = 0.3;  // m from the flange
+@@ -59,6 +62,8 @@
+         for (auto& v : e.load_inertia) s >> v;
+       } else if (key == "torque_bias") {
+         for (auto& v : e.torque_bias) s >> v;
++      } else if (key == "velocity_cap") {
++        for (auto& v : e.velocity_cap) s >> v;
+       } else {
+         throw std::runtime_error("robot_extras: unknown key '" + key + "' in " + path);
+       }
+@@ -71,10 +76,17 @@
+       if (std::abs(v) > kMaxLoadOffset) throw std::runtime_error("robot_extras: load_com beyond 0.3 m");
+     for (double v : e.torque_bias)
+       if (std::abs(v) > kMaxTorqueBias) throw std::runtime_error("robot_extras: torque_bias beyond 2 N m");
++    // Franka joint velocity limits [rad/s]; a cap above them could never be reached without a reflex.
++    const double joint_velocity_limit[7] = {2.175, 2.175, 2.175, 2.175, 2.61, 2.61, 2.61};
++    for (size_t i = 0; i < 7; i++)
++      if (e.velocity_cap[i] < 0.0 || e.velocity_cap[i] > joint_velocity_limit[i])
++        throw std::runtime_error("robot_extras: velocity_cap must be in [0, Franka joint velocity limit]");
+ 
+     std::cout << "robot_extras: " << path << ": load " << e.load_mass << " kg at (" << e.load_com[0] << ", "
+               << e.load_com[1] << ", " << e.load_com[2] << ") m, torque_bias [";
+     for (size_t i = 0; i < 7; i++) std::cout << e.torque_bias[i] << (i < 6 ? ", " : "]");
++    std::cout << ", velocity_cap [";
++    for (size_t i = 0; i < 7; i++) std::cout << e.velocity_cap[i] << (i < 6 ? ", " : "]");
+     std::cout << std::endl;
+     return e;
+   }
+diff -ruN b/src/feedback_controller/joint_impedance_feedback_controller.cpp c/src/feedback_controller/joint_impedance_feedback_controller.cpp
+--- a/franka-interface/src/feedback_controller/joint_impedance_feedback_controller.cpp	2026-11-30 19:10:09.738572108 -0800
++++ b/franka-interface/src/feedback_controller/joint_impedance_feedback_controller.cpp	2026-11-30 20:46:17.661915025 -0800
+@@ -1,5 +1,7 @@
+ #include "franka-interface/feedback_controller/joint_impedance_feedback_controller.h"
+ 
++#include <algorithm>
++
+ #include <franka/rate_limiting.h>
+ 
+ #include "franka-interface/robot_extras.h"
+@@ -51,12 +53,20 @@
+   // Compute torque command from joint impedance control law.
+   // Note: The answer to our Cartesian pose inverse kinematics is always in state.q_d with one
+   // time step delay.
+-  // Constant torque the firmware's gravity model misses (robot_extras.conf); zero without the file.
+-  const std::array<double, 7>& torque_bias = RobotExtras::get().torque_bias;
++  // Constant torque the firmware's gravity model misses, and the optional speed cap (robot_extras.conf).
++  const RobotExtras& extras = RobotExtras::get();
+   std::array<double, 7> tau_d_calculated;
+   for (size_t i = 0; i < 7; i++) {
+-    tau_d_calculated[i] = k_gains_[i] * (desired_joints[i] - robot_state.q[i])
+-          - d_gains_[i] * robot_state.dq[i] + coriolis[i] + torque_bias[i];
++    const double err = desired_joints[i] - robot_state.q[i];
++    double tau_pd = k_gains_[i] * err - d_gains_[i] * robot_state.dq[i];
++    const double cap = extras.velocity_cap[i];
++    if (cap > 0.0 && d_gains_[i] > 0.0) {
++      // Same law written as a velocity loop: the PD asks for speed (K/D) err. Clipping that request bounds the
++      // commanded speed; below the cap this equals K err - D dq exactly.
++      const double v_cmd = std::min(std::max(k_gains_[i] / d_gains_[i] * err, -cap), cap);
++      tau_pd = d_gains_[i] * (v_cmd - robot_state.dq[i]);
++    }
++    tau_d_calculated[i] = tau_pd + coriolis[i] + extras.torque_bias[i];
+   }
+ 
+   // The following line is only necessary if rate limiting is not activate. If we activated

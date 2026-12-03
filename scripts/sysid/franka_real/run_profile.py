@@ -19,6 +19,7 @@ import argparse
 import json
 import os
 import shlex
+import socket
 import subprocess
 import sys
 import time
@@ -29,12 +30,30 @@ PROFILES = os.environ.get("SYSID_PROFILES", os.path.join(HERE, "profiles_200hz")
 DATA = os.environ.get("SYSID_DATA", os.path.join(HERE, "data"))
 THOR = os.environ.get("SYSID_CONTROL_PC", "franka-thor")  # ssh host running franka-interface
 THOR_LOGS = os.environ.get("SYSID_CONTROL_PC_LOGS", "~/nv_srl_tutorials/franka_real_robot/logs")  # its --logdir
+THOR_EXTRAS = os.environ.get("SYSID_CONTROL_PC_EXTRAS", "~/nv_srl_tutorials/franka_real_robot/robot_extras.conf")
 THOR_TOOLS = "~/sysid_tools"
 THOR_RUNS = "~/sysid_runs"
 CONTAINER = os.environ.get("SYSID_CONTAINER", "frankapy_policy")  # frankapy container on this PC
+
+
+def _ros_master():
+    """$SYSID_ROS_MASTER_URI, else the first candidate with roscore listening (it has run on both PCs)."""
+    if "SYSID_ROS_MASTER_URI" in os.environ:
+        return os.environ["SYSID_ROS_MASTER_URI"]
+    candidates = ["http://10.29.92.249:11311", "http://10.29.92.26:11311"]  # this policy PC, then Thor
+    for uri in candidates:
+        host, port = uri.split("//")[1].split(":")
+        try:
+            socket.create_connection((host, int(port)), timeout=0.5).close()
+            return uri
+        except OSError:
+            pass
+    return candidates[0]
+
+
 ROS_ENV = [
     "-e",
-    f"ROS_MASTER_URI={os.environ.get('SYSID_ROS_MASTER_URI', 'http://10.29.92.26:11311')}",
+    f"ROS_MASTER_URI={_ros_master()}",
     "-e",
     f"ROS_IP={os.environ.get('SYSID_ROS_IP', '10.29.92.249')}",
 ]
@@ -68,6 +87,14 @@ def sizes(state, cmd):
     return int(a), int(b)
 
 
+def read_extras_conf():
+    """robot_extras.conf on the control PC (payload, torque bias, velocity cap, torque filter cutoff)."""
+    try:
+        return ssh(f"cat {THOR_EXTRAS} 2>/dev/null || echo '# no robot_extras.conf'")
+    except subprocess.CalledProcessError as exc:
+        return f"# could not read {THOR_EXTRAS}: {exc}"
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--profile", required=True, help="e.g. fit/j7_slow_reversal")
@@ -77,7 +104,12 @@ def main():
     p.add_argument("--profiles-dir", default=PROFILES)
     p.add_argument("--task-replay", action="store_true", help="passed to player.py")
     p.add_argument("--ignore-virtual-walls", action="store_true", help="passed to player.py")
+    p.add_argument("--via-home", action="store_true", help="passed to player.py")
+    p.add_argument("--step-test", action="store_true", help="passed to player.py")
+    p.add_argument("--k-gains", default="", help="passed to player.py (7 comma-separated values)")
+    p.add_argument("--d-gains", default="", help="passed to player.py (7 comma-separated values)")
     a = p.parse_args()
+    extras_conf = read_extras_conf()
 
     csv_path = os.path.join(a.profiles_dir, a.profile + ".csv")
     split, name = a.profile.split("/")
@@ -101,6 +133,10 @@ def main():
         + (" --goto-start" if a.goto_start else "")
         + (" --task-replay" if a.task_replay else "")
         + (" --ignore-virtual-walls" if a.ignore_virtual_walls else "")
+        + (" --via-home" if a.via_home else "")
+        + (" --step-test" if a.step_test else "")
+        + (f" --k-gains {shlex.quote(a.k_gains)}" if a.k_gains else "")
+        + (f" --d-gains {shlex.quote(a.d_gains)}" if a.d_gains else "")
     )
     t_start = time.time()
     proc = subprocess.run(
@@ -126,6 +162,10 @@ def main():
         "profile": a.profile,
         "profiles_dir": a.profiles_dir,
         "task_replay": a.task_replay,
+        "via_home": a.via_home,
+        "step_test": a.step_test,
+        "k_gains": a.k_gains or "default",
+        "d_gains": a.d_gains or "default",
         "session": a.session,
         "repeat": a.repeat,
         "run_dir": run_dir,
@@ -135,6 +175,7 @@ def main():
         "cmd_range": [c0, c1],
         "host_start_wall": t_start,
         "player_returncode": proc.returncode,
+        "robot_extras_conf": extras_conf,
     }
     with open(os.path.join(run_dir, "capture.json"), "w") as f:
         json.dump(info, f, indent=1)
