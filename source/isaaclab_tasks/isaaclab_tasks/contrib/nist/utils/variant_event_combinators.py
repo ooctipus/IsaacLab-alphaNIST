@@ -218,7 +218,8 @@ class variant_reset_accumulator(ManagerTermBase):
                 if valid_env_ids.numel() == 0:
                     break
                 condition_func = condition if callable(condition) else condition.func
-                valid_env_ids = valid_env_ids[condition_func(env, valid_env_ids)]
+                condition_params = {} if callable(condition) else condition.params
+                valid_env_ids = valid_env_ids[condition_func(env, valid_env_ids, **condition_params)]
             states = reset_state.get_reset_state(env, valid_env_ids, self.reset_assets, is_relative=True)
             finite = states.isfinite().all(dim=1)
             valid_env_ids, states = valid_env_ids[finite], states[finite]

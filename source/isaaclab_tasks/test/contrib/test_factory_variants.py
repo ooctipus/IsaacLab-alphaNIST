@@ -23,7 +23,7 @@ from scipy.spatial.transform import Rotation
 from tensordict import TensorDict
 
 import isaaclab.utils.math as math_utils
-from isaaclab.managers import EventTermCfg, ManagerTermBase, ObservationTermCfg, SceneEntityCfg
+from isaaclab.managers import EventTermCfg, ManagerTermBase, ManagerTermBaseCfg, ObservationTermCfg, SceneEntityCfg
 
 import isaaclab_tasks  # noqa: F401
 import isaaclab_tasks.contrib.nist.assembly_variants as factory_variants
@@ -57,8 +57,9 @@ from isaaclab_tasks.contrib.nist.mdp.observations import (
     scene_point_cloud_b,
     target_asset_pose_in_root_asset_frame,
 )
+from isaaclab_tasks.contrib.nist.mdp.terminations import in_bound
 from isaaclab_tasks.contrib.nist.utils import reset_state
-from isaaclab_tasks.contrib.nist.utils.event_combinators import ChainedResetTerms
+from isaaclab_tasks.contrib.nist.utils.event_combinators import ChainedResetTerms, reset_accumulator
 from isaaclab_tasks.contrib.nist.utils.pose_offset import Offset
 from isaaclab_tasks.contrib.nist.utils.sampling import SamplerCfg, UniformSamplingStrategyCfg
 from isaaclab_tasks.contrib.nist.utils.sdf import (
@@ -72,7 +73,7 @@ from isaaclab_tasks.contrib.nist.utils.variant_event_combinators import (
     variant_reset_accumulator,
 )
 from isaaclab_tasks.contrib.nist.variant_reset_env_cfg import VARIANT_ACCUMULATOR_RESET
-from isaaclab_tasks.utils.success_monitor import SuccessMonitorCfg
+from isaaclab_tasks.utils.success_monitor import SuccessMonitor, SuccessMonitorCfg
 
 
 class _MeshAsset:
@@ -1844,6 +1845,73 @@ def test_success_tolerance_ablation_preserves_orientation_and_asset_rules(monkey
         progress(env, **{key: value for key, value in cfg.params.items() if key != "position_tolerance"})
         torch.testing.assert_close(progress.is_success, expected)
         torch.testing.assert_close(env.extras["successes"], expected)
+
+
+@pytest.mark.parametrize("collector", [reset_accumulator, variant_reset_accumulator])
+def test_collection_checks_configured_asset_bounds(collector) -> None:
+    """Reject invalid held-object spawns even when the default robot root is in bounds."""
+    num_envs = 5
+    origins = torch.zeros(num_envs, 3)
+    origins[:, 0] = torch.arange(num_envs) * 2.0
+    states = torch.zeros(num_envs, 13)
+    states[:, :3] = origins
+    states[:, 0] += torch.tensor([-0.1, 0.01, 0.5, 0.75, 1.1])
+    states[:, 6] = 1.0
+    held = SimpleNamespace(
+        num_mesh_variants=1,
+        data=SimpleNamespace(
+            root_pos_w=wp.from_torch(states[:, :3].contiguous(), dtype=wp.vec3f),
+            root_state_w=wp.from_torch(states),
+        ),
+    )
+
+    class Scene(dict):
+        pass
+
+    scene = Scene(held=held, robot=SimpleNamespace(data=SimpleNamespace(root_pos_w=wp.from_torch(origins, wp.vec3f))))
+    scene.env_origins = origins
+    scene._articulations = {}
+    scene._rigid_objects = {"held": held}
+    variants = SimpleNamespace(variant_names=("asset",), variant_ids=torch.zeros(num_envs, dtype=torch.int32))
+    variants.prepare = lambda ids: variants.variant_ids.copy_(ids)
+    choice = SimpleNamespace(term_partitions={"start": None}, term_samples=torch.zeros(num_envs, dtype=torch.long))
+    choice.prepare = lambda ids: choice.term_samples.copy_(ids)
+
+    def reset(env, ids):
+        pass
+
+    reset.terms = {"reset_strategies": SimpleNamespace(func=choice)}
+    cfg = EventTermCfg(
+        func=collector,
+        mode="reset",
+        params={
+            "reset_term": EventTermCfg(func=reset, mode="reset"),
+            "reset_assets": ["held"],
+            "state_table_size": 2,
+            "sampling": SamplerCfg(),
+            "success_monitor_cfg": SuccessMonitorCfg(class_type=SuccessMonitor),
+            "acceptance_conditions": {
+                "bounds": ManagerTermBaseCfg(
+                    func=in_bound,
+                    params={
+                        "asset_cfg": SceneEntityCfg("held"),
+                        "in_bound_range": {"x": (0.05, 1.0), "y": (-0.675, 0.675), "z": (-0.05, 1.0)},
+                    },
+                ),
+            },
+        },
+    )
+    env = SimpleNamespace(
+        device="cpu",
+        num_envs=num_envs,
+        scene=scene,
+        event_manager=SimpleNamespace(get_term_cfg=lambda name: SimpleNamespace(func=variants)),
+        termination_manager=SimpleNamespace(get_term_cfg=lambda name: SimpleNamespace(func=None)),
+    )
+    accumulator = collector(cfg, env)
+    accumulator(env, torch.empty(0, dtype=torch.long), **cfg.params)
+    assert accumulator.state_data.shape == (2, 13)
+    assert ((accumulator.state_data[:, 0] >= 0.05) & (accumulator.state_data[:, 0] <= 1.0)).all()
 
 
 @pytest.mark.parametrize("targeted", [False, True])
