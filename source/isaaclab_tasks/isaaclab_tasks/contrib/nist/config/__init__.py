@@ -101,6 +101,18 @@ gym.register(
 
 
 gym.register(
+    id="IsaacContrib-Factory-SharedDecoder-Beta-Franka",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": "isaaclab_tasks.contrib.nist.factory_depth_beta_env_cfg:FactoryDepthBetaEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_beta_cfg:FactoryDepthBetaPPORunnerCfg",
+        "default_agent": "rsl_rl",
+    },
+)
+
+
+gym.register(
     id="IsaacContrib-Factory-State-Heteroscedastic-Franka",
     entry_point="isaaclab.envs:ManagerBasedRLEnv",
     disable_env_checker=True,
@@ -174,3 +186,32 @@ gym.register(
         "default_agent": "rsl_rl",
     },
 )
+
+# Beta remains opt-in for each state, depth and RGB policy family.
+for _beta_id, _beta_env, _beta_runner in (
+    ("IsaacContrib-Factory-State-Beta-Franka",
+     "factory_controller_aware_env_cfg:FactoryControllerAwareEnvCfg", "FactoryStateBetaPPORunnerCfg"),
+    ("IsaacEye-AlphaNIST-StateTeacher-Beta-Franka",
+     "factory_visual_beta_env_cfg:FactoryStateTeacherBetaEnvCfg", "FactoryStateBetaPPORunnerCfg"),
+    ("IsaacContrib-Factory-Variant-Depth-Beta-Franka",
+     "factory_depth_beta_env_cfg:FactoryDepthBetaEnvCfg", "FactoryDirectDepthBetaPPORunnerCfg"),
+    ("IsaacEye-AlphaNIST-UniformScene-Beta-Franka",
+     "factory_visual_beta_env_cfg:FactoryUniformSceneBetaEnvCfg", "FactoryUniformSceneBetaPPORunnerCfg"),
+    ("IsaacEye-AlphaNIST-UniformWristScene-Beta-Franka",
+     "factory_visual_beta_env_cfg:FactoryUniformWristSceneBetaEnvCfg", "FactoryUniformWristSceneBetaPPORunnerCfg"),
+    ("IsaacEye-AlphaNIST-FixedGaze-Beta-Franka",
+     "factory_visual_beta_env_cfg:FactoryFixedGazeBetaEnvCfg", "FactoryFixedGazeBetaPPORunnerCfg"),
+    ("IsaacEye-AlphaNIST-Foveated-Beta-Franka",
+     "factory_visual_beta_env_cfg:FactoryFoveatedBetaEnvCfg", "FactoryFoveatedBetaPPORunnerCfg"),
+):
+    gym.register(
+        id=_beta_id,
+        entry_point="isaaclab.envs:ManagerBasedRLEnv",
+        disable_env_checker=True,
+        kwargs={
+            "env_cfg_entry_point": f"isaaclab_tasks.contrib.nist.{_beta_env}",
+            "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_beta_cfg:{_beta_runner}",
+            "rsl_rl_ppo_cfg_entry_point": f"{agents.__name__}.rsl_rl_beta_cfg:{_beta_runner}",
+            "default_agent": "rsl_rl",
+        },
+    )

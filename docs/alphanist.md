@@ -367,6 +367,10 @@ updates, 32 rollout steps, four minibatches, and five learning epochs. Start a
 fresh checkpoint for this distribution contract. This capability does not
 establish reproduction or performance of the historical reference experiment.
 
+For bounded Beta arm exploration, see the [state, depth and RGB PPO recipes](nist_depth_training.md#beta-exploration-for-state-depth-and-rgb-ppo).
+These optional tasks retain Gaussian gripper actions and, for learned-gaze policies,
+Gaussian camera actions.
+
 ## Processed joint-command limits
 
 The `rate_limited_gripper` action preset bounds processed arm increments to
