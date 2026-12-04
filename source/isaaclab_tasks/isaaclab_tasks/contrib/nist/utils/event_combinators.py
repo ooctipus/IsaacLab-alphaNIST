@@ -55,7 +55,7 @@ class reset_accumulator(ManagerTermBase):
 
     def __init__(self, cfg, env):
         super().__init__(cfg, env)
-        self.acceptance_conditions = [condition.func for condition in cfg.params["acceptance_conditions"].values()]
+        self.acceptance_conditions = cfg.params["acceptance_conditions"]
 
         # Filter to scene-resident assets: callers may include "optional" assets
         # that only exist for a subset of presets.
@@ -134,8 +134,8 @@ class reset_accumulator(ManagerTermBase):
                 prev_size = state_size
                 reset_term.func(env, all_env_ids, **reset_term.params)
                 valid_mask = torch.ones(len(all_env_ids), dtype=torch.bool, device=env.device)
-                for condition in self.acceptance_conditions:
-                    valid_mask &= condition(env, all_env_ids)
+                for condition in self.acceptance_conditions.values():
+                    valid_mask &= condition.func(env, all_env_ids, **condition.params)
 
                 valid_env_ids = all_env_ids[valid_mask]
                 if valid_env_ids.numel() > 0:
