@@ -37,6 +37,10 @@ _INSERTION_GEOMETRY = {
     variant.name: (variant.insertion_keypoint, AssemblyProfile(variant.profile).assembled_offset)
     for variant in ASSEMBLY_VARIANTS
 }
+ASSEMBLY_CONTACT_FORCE_THRESHOLDS = {
+    variant.name: 150.0 if variant.name.startswith(("rod_insert", "peg_insert")) else 50.0
+    for variant in ASSEMBLY_VARIANTS
+}
 
 
 @configclass
@@ -195,7 +199,10 @@ class FactoryTerminationsCfg:
 
     assembly_contact_force = DoneTerm(
         func=mdp.assembly_contact_force,
-        params={"threshold": 50.0, "sensor_cfg": SceneEntityCfg("assembly_contact")},
+        params={
+            "threshold": preset(default=50.0, **ASSEMBLY_CONTACT_FORCE_THRESHOLDS),
+            "sensor_cfg": SceneEntityCfg("assembly_contact"),
+        },
     )
 
     oob = DoneTerm(

@@ -183,34 +183,39 @@ def success_termination(env: ManagerBasedRLEnv, context: str = "progress_context
     return env.termination_manager.get_term_cfg(context).func.is_success
 
 
-def assembly_contact_force(
-    env: ManagerBasedRLEnv,
-    threshold: float,
-    sensor_cfg: SceneEntityCfg = SceneEntityCfg("assembly_contact"),
-) -> torch.Tensor:
-    """Terminate when the held asset drives the fixed asset harder than the contact can take.
+class assembly_contact_force(ManagerTermBase):
+    """Terminate when a held asset exceeds its assembly's fixture or board force limit.
 
-    Reads the filtered pair force rather than the net force on the held asset: the
-    net force is dominated by the gripper holding it, which says nothing about the
-    thread. The threshold should sit below the load at which the contact settings
-    in use let the held asset pass through -- screened with the nut/bolt tunneling
-    example in Newton.
+    Filtered pair forces exclude gripper squeeze. A scalar threshold applies to a
+    static assembly; a tuple follows the fixed asset's mesh variant order and is
+    indexed by the currently active assembly, including after resets.
 
-    This bounds force-driven penetration only. Tunneling that comes from too coarse
-    a collision rate happens because the contact is never generated, so the force
-    reads low exactly when it fails; pair this with a check that the held asset has
-    not descended further than its screw phase allows.
-
-    Args:
-        threshold: Contact force magnitude that ends the episode [N].
-        sensor_cfg: The filtered contact sensor on the held asset.
-
-    Returns:
-        Per-environment termination flags, shape ``(num_envs,)``.
+    A force limit cannot detect tunneling that generates no contact.
     """
-    # (N, sensors, filters, 3) -> largest pair force per environment
-    forces = env.scene.sensors[sensor_cfg.name].data.force_matrix_w.torch
-    return torch.linalg.norm(forces, dim=-1).flatten(start_dim=1).max(dim=1)[0] > threshold
+
+    def __init__(self, cfg: DoneTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self.sensor = env.scene[cfg.params["sensor_cfg"].name]
+        self.fixed_asset = env.scene[cfg.params["fixed_asset_cfg"].name]
+        self.threshold = cfg.params["threshold"]
+        if isinstance(self.threshold, tuple):
+            if len(self.threshold) != self.fixed_asset.num_mesh_variants:
+                raise ValueError("Contact force thresholds must match the fixed asset's mesh variants.")
+            self.threshold = torch.tensor(self.threshold, device=env.device)
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        threshold: float | tuple[float, ...],
+        sensor_cfg: SceneEntityCfg = SceneEntityCfg("assembly_contact"),
+        fixed_asset_cfg: SceneEntityCfg = SceneEntityCfg("fixed_asset"),
+    ) -> torch.Tensor:
+        limit = self.threshold
+        if isinstance(limit, torch.Tensor):
+            limit = limit[self.fixed_asset.mesh_variant_ids.torch.long()]
+        # (N, sensors, filters, 3) -> largest pair force per environment.
+        forces = self.sensor.data.force_matrix_w.torch
+        return torch.linalg.norm(forces, dim=-1).flatten(start_dim=1).max(dim=1)[0] > limit
 
 
 def solver_reset_required(env: ManagerBasedRLEnv) -> torch.Tensor:

@@ -358,6 +358,64 @@ def test_scene_uses_one_ordered_pair_bank() -> None:
     assert held_paths == [variant.held_asset.spawn.usd_path for variant in ASSEMBLY_VARIANTS]
 
 
+@pytest.mark.kitless
+def test_contact_force_limit_tracks_board_holes_and_reset_asset_changes() -> None:
+    """Allow 150 N for board holes and 50 N for other assemblies, including after asset switches."""
+    from isaaclab_tasks.contrib.nist.factory_env_cfg import FactoryTerminationsCfg
+    from isaaclab_tasks.contrib.nist.factory_scenes_cfg import FactorySceneCfg
+    from isaaclab_tasks.utils import resolve_presets, resolve_task_config
+
+    cfg, _ = resolve_task_config("IsaacContrib-Factory-State-Heteroscedastic-Franka", None, overrides=[])
+    assert cfg.scene.assembly_contact.filter_prim_paths_expr == [
+        cfg.scene.fixed_asset.prim_path,
+        cfg.scene.nistboard.prim_path,
+    ]
+    count = len(ASSEMBLY_VARIANTS)
+    fixed = _MeshAsset(torch.arange(count, dtype=torch.int32))
+    forces = torch.zeros(count, 1, 2, 3)
+    sensor = SimpleNamespace(data=SimpleNamespace(force_matrix_w=SimpleNamespace(torch=forces)))
+    env = SimpleNamespace(device="cpu", num_envs=count, scene={"fixed_asset": fixed, "assembly_contact": sensor})
+    term_cfg = cfg.terminations.assembly_contact_force
+    term = term_cfg.func(term_cfg, env)
+    board_ids = [
+        ASSEMBLY_VARIANT_NAMES.index(f"{kind}_insert_{size}mm") for kind in ("rod", "peg") for size in (4, 8, 12, 16)
+    ]
+    expected = torch.ones(count, dtype=torch.bool)
+    expected[board_ids] = False
+
+    # An 89 N board impact ends a nut/connector episode, but no longer ends rod/peg episodes.
+    forces[:, 0, 1, 2] = 89.0
+    torch.testing.assert_close(term(env, **term_cfg.params), expected)
+    fixed.mesh_variant_ids.torch.copy_(torch.arange(count - 1, -1, -1, dtype=torch.int32))
+    torch.testing.assert_close(term(env, **term_cfg.params), expected.flip(0))
+    fixed.mesh_variant_ids.torch.copy_(torch.arange(count, dtype=torch.int32))
+
+    # Both filtered bodies use the active assembly's limit; equality does not terminate.
+    for channel, magnitude, result in (
+        (0, 50.0, torch.zeros_like(expected)),
+        (1, 150.0, expected),
+        (0, 150.1, torch.ones_like(expected)),
+    ):
+        forces.zero_()
+        forces[:, 0, channel, 2] = magnitude
+        torch.testing.assert_close(term(env, **term_cfg.params), result)
+
+    # Static presets share the same rule without a mesh-variant bank.
+    forces.zero_()
+    forces[:, 0, 1, 2] = 89.0
+    for name, terminated in (
+        ("rod_insert_16mm", False),
+        ("peg_insert_4mm", False),
+        ("nut_thread_m8", True),
+        ("bnc", True),
+    ):
+        scene = resolve_presets(FactorySceneCfg(), selected=(name,))
+        assert scene.nistboard.prim_path in scene.assembly_contact.filter_prim_paths_expr
+        term_cfg = resolve_presets(FactoryTerminationsCfg(), selected=(name,)).assembly_contact_force
+        term = term_cfg.func(term_cfg, env)
+        torch.testing.assert_close(term(env, **term_cfg.params), torch.full((count,), terminated))
+
+
 def test_variant_configuration_has_one_owner() -> None:
     """Forbid restoring a package whose only purpose is selecting a config."""
     contrib_root = Path(__file__).parents[2] / "isaaclab_tasks" / "contrib"

@@ -15,6 +15,7 @@ from isaaclab.utils import configclass
 from . import mdp
 from .assembly_variants import ASSEMBLY_VARIANT_NAMES
 from .factory_env_cfg import (
+    ASSEMBLY_CONTACT_FORCE_THRESHOLDS,
     JOINT_CONTROL_DIAGNOSTICS_EVENT,
     NEWTON_SOLVER_RESET_REWARD,
     NEWTON_SOLVER_RESET_TERMINATION,
@@ -159,6 +160,13 @@ class FactoryVariantRewardsCfg(FactoryRewardsCfg):
 class FactoryVariantTerminationsCfg(FactoryTerminationsCfg):
     """Use variant geometry and Newton failure detection."""
 
+    assembly_contact_force = DoneTerm(
+        func=mdp.assembly_contact_force,
+        params={
+            "threshold": tuple(ASSEMBLY_CONTACT_FORCE_THRESHOLDS[name] for name in ASSEMBLY_VARIANT_NAMES),
+            "sensor_cfg": SceneEntityCfg("assembly_contact"),
+        },
+    )
     progress_context = DoneTerm(
         func=mdp.variant_progress_context,
         params={

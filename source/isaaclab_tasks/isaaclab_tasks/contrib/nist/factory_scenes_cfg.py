@@ -24,7 +24,7 @@ from .factory_presets import (
 
 
 def assembly_contact_sensor(held: RigidObjectCfg, fixed: RigidObjectCfg) -> ContactSensorCfg:
-    """Contact sensor on the held asset, filtered to report only the fixed asset.
+    """Contact sensor on the held asset, filtered to report the fixed asset and board.
 
     Filtering matters: the net force on the held asset is dominated by the gripper
     holding it, so an unfiltered sensor cannot tell "the fingers are squeezing"
@@ -33,7 +33,7 @@ def assembly_contact_sensor(held: RigidObjectCfg, fixed: RigidObjectCfg) -> Cont
     # All authored task parts expose their rigid body at the asset root.
     return ContactSensorCfg(
         prim_path=held.prim_path,
-        filter_prim_paths_expr=[fixed.prim_path],
+        filter_prim_paths_expr=[fixed.prim_path, assets.NISTBOARD_CFG.prim_path],
         history_length=1,
         update_period=0.0,
     )
