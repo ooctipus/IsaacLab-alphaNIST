@@ -610,12 +610,14 @@ def test_policy_observes_scene_geometry_and_symmetric_mating_pose() -> None:
 
 def test_factory_agent_routes_perception_through_point_cloud_encoder() -> None:
     """Keep geometry out of the state MLP and route it through the point-cloud encoder."""
+    from isaaclab_tasks.utils import resolve_presets
+
     observations = FactoryVariantObservationsCfg()
-    runner = FactoryVariantPPORunnerCfg()
+    runner = resolve_presets(FactoryVariantPPORunnerCfg())
 
     assert not hasattr(observations.policy, "scene_point_cloud")
     assert observations.perception.scene_point_cloud.func is scene_point_cloud_b
-    assert runner.obs_groups.default == {
+    assert runner.obs_groups == {
         "actor": ["policy", "perception"],
         "critic": ["policy", "perception"],
     }
@@ -635,7 +637,7 @@ def test_factory_agent_routes_perception_through_point_cloud_encoder() -> None:
     assert not hasattr(runner.actor, "point_cloud_group")
     serialized_encoder = runner.to_dict()["actor"]["encoder_cfg"]["perception"]
     assert serialized_encoder["class_name"].endswith(":MLPEncoder")
-    assert runner.algorithm.default.num_mini_batches == 4
+    assert runner.algorithm.num_mini_batches == 4
 
 
 def test_simba_model_combines_flattened_scene_mlp_with_residual_head() -> None:
@@ -1166,6 +1168,9 @@ def test_accumulator_covers_cells_then_soft_balances_and_removes_precollection_t
         event_manager=SimpleNamespace(get_term_cfg=lambda name: SimpleNamespace(func=variants)),
     )
     accumulator = variant_reset_accumulator.__new__(variant_reset_accumulator)
+    accumulator.num_modes = 1
+    accumulator.prediction_std_weight = 0.0
+    accumulator.state_probability = None
     accumulator._variant_context_name = "assembly_variants"
     accumulator._tag_term_name = "reset_strategies"
     accumulator._state_target_size = 4
@@ -1206,6 +1211,9 @@ def test_accumulator_covers_cells_then_soft_balances_and_removes_precollection_t
 def test_accumulator_reports_adaptive_cell_probabilities(empty_margin: bool) -> None:
     """Report the effective curriculum distribution instead of flattening every grid cell."""
     accumulator = variant_reset_accumulator.__new__(variant_reset_accumulator)
+    accumulator.num_modes = 1
+    accumulator.prediction_std_weight = 0.0
+    accumulator.state_probability = None
     accumulator.state_cell_indices = torch.arange(6).repeat_interleave(4)
     if empty_margin:
         accumulator.state_cell_indices %= 3
@@ -1228,6 +1236,7 @@ def test_accumulator_reports_adaptive_cell_probabilities(empty_margin: bool) -> 
     accumulator.reset_assets = []
     accumulator.state_data = torch.empty((24, 0))
     accumulator.sampled_slots = torch.full((8,), -1, dtype=torch.long)
+    accumulator.sampled_modes = torch.zeros(8, dtype=torch.long)
     accumulator.sampled_cells = torch.full_like(accumulator.sampled_slots, -1)
     accumulator._num_cells = 6
     accumulator._num_variants = 3
@@ -1277,6 +1286,9 @@ def test_accumulator_reports_adaptive_cell_probabilities(empty_margin: bool) -> 
 def test_accumulator_success_grid_pools_outcomes_by_label_and_asset() -> None:
     """Compute each grid cell from the episodes actually measured in that cell."""
     accumulator = variant_reset_accumulator.__new__(variant_reset_accumulator)
+    accumulator.num_modes = 1
+    accumulator.prediction_std_weight = 0.0
+    accumulator.state_probability = None
     accumulator.state_cell_indices = torch.tensor([0, 0, 1, 2, 3, 3])
     accumulator._num_cells = 4
     accumulator.cell_success_rate = torch.empty((2, 2))
@@ -1310,11 +1322,15 @@ def test_accumulator_success_monitor_tracks_every_state_slot() -> None:
             self.success_rate = torch.zeros(num_partitions * partition_size, device=device)
 
     accumulator = variant_reset_accumulator.__new__(variant_reset_accumulator)
+    accumulator.num_modes = 1
+    accumulator.prediction_std_weight = 0.0
+    accumulator.state_probability = None
     accumulator.precollecting_phase = False
     accumulator._requested_reset_assets = []
     accumulator.reset_assets = []
     accumulator.state_data = torch.empty((24, 0))
     accumulator.sampled_slots = torch.full((8,), -1, dtype=torch.long)
+    accumulator.sampled_modes = torch.zeros(8, dtype=torch.long)
     accumulator.success_monitor = None
     accumulator._success_monitor_cfg = SimpleNamespace(class_type=Monitor)
     env = SimpleNamespace(
@@ -1907,3 +1923,60 @@ def test_collection_covers_cells_and_filters_invalid_states(monkeypatch, capsys,
         assert counts.max() - counts.min() > 1
     assert not accumulator.precollecting_phase
     assert "reset_term" not in cfg.params
+
+
+def test_prediction_mixture_keeps_separate_controller_histories_and_finite_window():
+    """Scores mix normalized distributions; old predictions expire and routing stays episode-local."""
+    cfg = SimpleNamespace(
+        params={
+            "acceptance_conditions": {},
+            "reset_assets": [],
+            "state_table_size": 2,
+            "sampling": SamplerCfg(strategies=[UniformSamplingStrategyCfg()], eps=1e-3),
+            "success_monitor_cfg": SuccessMonitorCfg(),
+        }
+    )
+    progress = SimpleNamespace(is_success=torch.tensor([True, False]))
+    env = SimpleNamespace(
+        num_envs=2,
+        device="cpu",
+        extras={},
+        scene=SimpleNamespace(_articulations={}, _rigid_objects={}),
+        termination_manager=SimpleNamespace(get_term_cfg=lambda _: SimpleNamespace(func=progress)),
+    )
+    bank = variant_reset_accumulator(cfg, env)
+    bank.precollecting_phase = False
+    bank.state_cell_indices.zero_()
+    bank.enable_prediction_sampling(2, 0.5, 20)
+    slots = torch.arange(2)
+    for i in range(20):
+        bank.record_predictions(slots, torch.tensor([[0.5, float(i % 2)], [0.5, 0.5]]))
+    torch.testing.assert_close(bank.prediction_std, torch.tensor([0.0, 0.0, 0.5, 0.0]))
+    probabilities, _ = bank._sample_marginally_balanced(10)
+    expected = 0.125 + 0.5 * torch.tensor([0.001, 0.001, 0.501, 0.001]) / 0.504
+    torch.testing.assert_close(probabilities, expected)
+    bank.state_probability = 0.8
+    probabilities, _ = bank._sample_marginally_balanced(10)
+    torch.testing.assert_close(probabilities.reshape(2, 2).sum(-1), torch.tensor([0.2, 0.8]))
+    for _ in range(20):
+        bank.record_predictions(slots, torch.full((2, 2), 0.5))
+    torch.testing.assert_close(bank.prediction_std, torch.zeros(4))
+    # The same physical reset succeeds under one controller and fails under the other.
+    bank.sampled_slots.zero_()
+    bank.sampled_modes.copy_(torch.tensor([0, 1]))
+    bank(env, torch.arange(2), **cfg.params)
+    torch.testing.assert_close(bank.success_monitor.success_rate, torch.tensor([1.0, 0.0, 0.0, 0.0]))
+    torch.testing.assert_close(bank.success_monitor.success_size, torch.tensor([1, 0, 1, 0]))
+
+
+def test_failed_terminal_reward_includes_timeout_but_excludes_success():
+    from isaaclab_tasks.contrib.nist.mdp.rewards import unsuccessful_termination
+
+    progress = SimpleNamespace(is_success=torch.tensor([False, False, True, False]))
+    env = SimpleNamespace(
+        termination_manager=SimpleNamespace(
+            dones=torch.tensor([True, True, True, False]),
+            get_term_cfg=lambda _: SimpleNamespace(func=progress),
+        )
+    )
+    torch.testing.assert_close(unsuccessful_termination(env), torch.tensor([1.0, 1.0, 0.0, 0.0]))

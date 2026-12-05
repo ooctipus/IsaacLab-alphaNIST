@@ -1,0 +1,1 @@
+* Added a finite-horizon success critic and a reset curriculum combining empirical SGS with the temporal standard deviation of success predictions, including optional SGS selection of state and vision controllers.

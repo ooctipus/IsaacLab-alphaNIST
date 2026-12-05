@@ -35,6 +35,12 @@ def success_reward(env: ManagerBasedRLEnv, context: str = "progress_context") ->
     return env.termination_manager.get_term_cfg(context).func.is_success.float()
 
 
+def unsuccessful_termination(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """Count every failed terminal outcome, including a finite-horizon timeout."""
+    success = env.termination_manager.get_term_cfg("progress_context").func.is_success
+    return (env.termination_manager.dones & ~success).float()
+
+
 def zero_reward_on_solver_reset(env: ManagerBasedRLEnv) -> torch.Tensor:
     """Replace invalid-world rewards after the additive reward terms."""
     from .terminations import solver_reset_required

@@ -108,16 +108,17 @@ class NewtonCollisionPipelineCfg:
         """
 
         sdf_max_resolution: int | None = 64
-        """Maximum SDF grid dimension [dimensionless].
+        """Default maximum SDF grid dimension for shapes without an explicit resolution [dimensionless].
 
         Must be positive, less than ``65536``, and divisible by 8. Ignored when
         :attr:`sdf_target_voxel_size` is set.
         """
 
         sdf_target_voxel_size: float | None = None
-        """Target SDF voxel size [m].
+        """Default target SDF voxel size for shapes without an explicit resolution [m].
 
-        When set, this takes precedence over :attr:`sdf_max_resolution`.
+        When set, this takes precedence over :attr:`sdf_max_resolution`. A shape's
+        authored voxel size or maximum resolution takes precedence over both defaults.
         """
 
         sdf_narrow_band_inner: float = -0.1

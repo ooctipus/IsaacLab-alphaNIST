@@ -179,11 +179,19 @@ class FactoryRewardsCfg:
         params={"asset_cfg": SceneEntityCfg("robot", joint_names=JointEffortNamesCfg())},  # type:ignore
         weight=-1e-4,
     )
-    early_termination = RewTerm(func=mdp.is_terminated_term, params={"term_keys": "abnormal"}, weight=-0.01)
+    early_termination = preset(
+        default=RewTerm(func=mdp.is_terminated_term, params={"term_keys": "abnormal"}, weight=-0.01),
+        finite_success=None,
+    )
     success_reward = RewTerm(func=mdp.success_reward, weight=100.0)
     solver_reset_reward = preset(
         default=None,
         newton_mjwarp=NEWTON_SOLVER_RESET_REWARD,
+    )
+    # After solver sanitization, so invalid physics still receives the terminal failure penalty.
+    failure_reward = preset(
+        default=None,
+        finite_success=RewTerm(func="isaaclab_tasks.contrib.nist.mdp.rewards:unsuccessful_termination", weight=-20.0),
     )
 
 

@@ -77,6 +77,10 @@ class variant_reset_accumulator(ManagerTermBase):
         self.monitor_success_rate: torch.Tensor | None = None
         self.success_monitor = None
         self._sampler: Sampler | None = None
+        self.num_modes = 1
+        self.sampled_modes = torch.zeros_like(self.sampled_slots)
+        self.prediction_std_weight = 0.0
+        self.state_probability: float | None = None
 
     def __call__(
         self,
@@ -124,7 +128,8 @@ class variant_reset_accumulator(ManagerTermBase):
         if monitor_ids.numel() > 0:
             monitor_ids = monitor_ids[self.sampled_slots[monitor_ids] >= 0]
         if monitor_ids.numel() > 0:
-            self.success_monitor.success_update(self.sampled_slots[monitor_ids], progress.is_success[monitor_ids])
+            slots = self.sampled_modes[monitor_ids] * len(self.state_data) + self.sampled_slots[monitor_ids]
+            self.success_monitor.success_update(slots, progress.is_success[monitor_ids])
 
         log: dict[str, float] = {}
         if report:
@@ -135,7 +140,9 @@ class variant_reset_accumulator(ManagerTermBase):
             if self._sampler is None:
                 self._sampler = instantiate(self._sampling_cfg, self.monitor_success_rate)
 
-            probs, slot_idx = self._sample_marginally_balanced(len(env_ids))
+            probs, samples = self._sample_marginally_balanced(len(env_ids))
+            slot_idx = samples % len(self.state_data)
+            self.sampled_modes[env_ids] = samples // len(self.state_data)
             self.sampled_slots[env_ids] = slot_idx
             self.sampled_cells[env_ids] = self.state_cell_indices[slot_idx]
             reset_state.set_reset_state(env, self.state_data[slot_idx], env_ids, self.reset_assets, is_relative=True)
@@ -301,32 +308,77 @@ class variant_reset_accumulator(ManagerTermBase):
         del self.cfg.params["reset_term"]
         self.precollecting_phase = False
 
+    def enable_prediction_sampling(self, num_modes: int, weight: float, history_length: int = 20) -> None:
+        """Track outcomes and fixed-reset predictions separately for each controller."""
+        if self.precollecting_phase or num_modes not in (1, 2) or not 0 < weight <= 1 or history_length < 2:
+            raise ValueError("Prediction sampling needs a collected bank, 1-2 modes, and valid history/weight.")
+        self.num_modes = num_modes
+        self.prediction_std_weight = weight
+        count = num_modes * len(self.state_data)
+        self.success_monitor = instantiate(self._success_monitor_cfg, num_modes, len(self.state_data), self._env.device)
+        self.monitor_success_rate = self.success_monitor.success_rate
+        self._sampler = instantiate(self._sampling_cfg, self.monitor_success_rate)
+        self.prediction_history = self.state_data.new_zeros((count, history_length))
+        self.prediction_count = torch.zeros(count, device=self.state_data.device, dtype=torch.long)
+        self.prediction_cursor = torch.zeros_like(self.prediction_count)
+        self.prediction_std = self.state_data.new_zeros(count)
+
+    def record_predictions(self, slots: torch.Tensor, predictions: torch.Tensor) -> None:
+        """Append one prediction per mode and fixed reset; never mix controller histories."""
+        rows = (torch.arange(self.num_modes, device=slots.device)[:, None] * len(self.state_data) + slots).flatten()
+        values = predictions.T.flatten().clamp(0, 1)
+        self.prediction_history[rows, self.prediction_cursor[rows]] = values
+        self.prediction_cursor[rows] = (self.prediction_cursor[rows] + 1) % self.prediction_history.shape[1]
+        self.prediction_count[rows] = (self.prediction_count[rows] + 1).clamp_max(self.prediction_history.shape[1])
+        history = self.prediction_history[rows]
+        count = self.prediction_count[rows]
+        mean = history.sum(-1) / count
+        variance = history.square().sum(-1) / count - mean.square()
+        self.prediction_std[rows] = variance.clamp_min(0).sqrt()
+
     def _sample_marginally_balanced(self, num_samples: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Balance label and asset marginals without flattening their joint curriculum."""
         probabilities = self._sampler.probabilities()
-        raw_cell_probabilities = probabilities.new_zeros(self._num_cells)
-        raw_cell_probabilities.scatter_add_(0, self.state_cell_indices, probabilities)
-        cell_probabilities = raw_cell_probabilities.view_as(self.cell_probabilities).clone()
+        if self.prediction_std_weight:
+            variation = self.prediction_std + self._sampling_cfg.eps
+            probabilities = probabilities * (1 - self.prediction_std_weight)
+            probabilities = probabilities + self.prediction_std_weight * variation / variation.sum()
+        # Scheduled routing fixes each mode's mass. SGS instead balances the shared label/asset marginals,
+        # leaving the joint mode/reset distribution adaptive.
+        scheduled = self.state_probability is not None
+        groups = self.num_modes if scheduled else 1
+        cells = self.state_cell_indices.repeat(self.num_modes)
+        if scheduled:
+            modes = torch.arange(self.num_modes, device=cells.device).repeat_interleave(len(self.state_data))
+            cells = cells + modes * self._num_cells
+        raw_cell_probabilities = probabilities.new_zeros(groups * self._num_cells)
+        raw_cell_probabilities.scatter_add_(0, cells, probabilities)
+        cell_probabilities = raw_cell_probabilities.view(groups, *self.cell_probabilities.shape).clone()
         tiny = torch.finfo(cell_probabilities.dtype).tiny
         for _ in range(4):
             cell_probabilities.div_(
-                cell_probabilities.sum(dim=1, keepdim=True).clamp_min(tiny) * cell_probabilities.shape[0]
+                cell_probabilities.sum(dim=-1, keepdim=True).clamp_min(tiny) * cell_probabilities.shape[-2]
             )
             cell_probabilities.div_(
-                cell_probabilities.sum(dim=0, keepdim=True).clamp_min(tiny) * cell_probabilities.shape[1]
+                cell_probabilities.sum(dim=-2, keepdim=True).clamp_min(tiny) * cell_probabilities.shape[-1]
             )
-        cell_probabilities.div_(cell_probabilities.sum())
+        cell_probabilities.div_(cell_probabilities.sum(dim=(-1, -2), keepdim=True).clamp_min(tiny))
+        if scheduled:
+            mode_weights = probabilities.new_tensor([1 - self.state_probability, self.state_probability])
+            cell_probabilities *= mode_weights[:, None, None]
 
-        self.cell_probabilities.copy_(cell_probabilities)
+        self.cell_probabilities.copy_(cell_probabilities.sum(0))
         cell_scale = cell_probabilities.flatten().div_(raw_cell_probabilities.clamp_min(tiny))
-        probabilities.mul_(cell_scale[self.state_cell_indices]).div_(probabilities.sum())
+        probabilities.mul_(cell_scale[cells])
+        probabilities.div_(probabilities.sum())
         return probabilities, self._sampler.sample(probabilities, num_samples)
 
     def _update_cell_success_rate(self) -> None:
         successes = self.success_monitor.success_buf.sum(dim=1)
         episodes = self.success_monitor.success_size.to(successes.dtype)
-        cell_successes = successes.new_zeros(self._num_cells).scatter_add_(0, self.state_cell_indices, successes)
-        cell_episodes = episodes.new_zeros(self._num_cells).scatter_add_(0, self.state_cell_indices, episodes)
+        cells = self.state_cell_indices.repeat(self.num_modes)
+        cell_successes = successes.new_zeros(self._num_cells).scatter_add_(0, cells, successes)
+        cell_episodes = episodes.new_zeros(self._num_cells).scatter_add_(0, cells, episodes)
         rates = cell_successes / cell_episodes.clamp_min(1.0)
         rates[cell_episodes == 0] = torch.nan
         self.cell_success_rate.copy_(rates.view_as(self.cell_success_rate))

@@ -69,7 +69,7 @@ class FactoryVariantSceneCfg(InteractiveSceneCfg):
     )
     assembly_contact = ContactSensorCfg(
         prim_path="{ENV_REGEX_NS}/HeldAsset",
-        filter_prim_paths_expr=["{ENV_REGEX_NS}/FixedAsset"],
+        filter_prim_paths_expr=["{ENV_REGEX_NS}/FixedAsset", "{ENV_REGEX_NS}/NistBoard"],
         history_length=0,
         update_period=0.0,
     )

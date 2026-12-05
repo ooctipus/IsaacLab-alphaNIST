@@ -25,6 +25,9 @@ from isaaclab.utils import configclass
 
 from isaaclab_rl.rsl_rl import RslRlMLPModelCfg
 
+POLICY_BRANCH = "shared_decoder_branch"
+"""Training-only route: zero selects vision, one selects state."""
+
 
 @configclass
 class SimBaModelCfg:
@@ -264,6 +267,28 @@ class SimBaModel(MLPModel):
 
     def _get_latent_dim(self) -> int:
         return self.obs_dim + sum(self._encoder_output_dims[group] for group in self.encoded_obs_groups)
+
+
+class SuccessCritic(SimBaModel):
+    """Independent shaped-return and Bernoulli-success heads on the same critic backbone."""
+
+    def __init__(self, obs, obs_groups, obs_set, output_dim, predict_success: bool = True, **kwargs):
+        self.predict_success = predict_success
+        self.num_success_heads = output_dim
+        super().__init__(obs, obs_groups, obs_set, output_dim * (2 if predict_success else 1), **kwargs)
+        self.success_logits: torch.Tensor | None = None
+
+    def forward(self, obs, masks=None, hidden_state=None, stochastic_output=False):
+        outputs = super().forward(obs, masks, hidden_state, stochastic_output)
+        if not self.predict_success:
+            return outputs
+        values, self.success_logits = outputs.split(self.num_success_heads, dim=-1)
+        return values
+
+    def success_probabilities(self, obs: TensorDict) -> torch.Tensor:
+        """Evaluate all controller heads on identical fixed reset inputs."""
+        outputs = super().forward(obs)
+        return outputs[..., self.num_success_heads :].sigmoid()
 
 
 class _TorchSimBaModel(nn.Module):

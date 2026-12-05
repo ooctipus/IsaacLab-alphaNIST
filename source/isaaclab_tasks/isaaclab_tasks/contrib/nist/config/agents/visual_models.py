@@ -19,7 +19,7 @@ from rsl_rl.utils import unpad_trajectories
 from tensordict import TensorDict
 from torch import nn
 
-from isaaclab_tasks.contrib.nist.config.agents.models import SimBaModel, SimBaNetwork
+from isaaclab_tasks.contrib.nist.config.agents.models import POLICY_BRANCH, SimBaModel, SimBaNetwork, SuccessCritic
 
 
 class VisionFusion(nn.Module):
@@ -199,20 +199,29 @@ class SpatialSoftmax2d(nn.Module):
 class DepthEncoder(nn.Module):
     """Encode ``[N, H, W, 1]`` normalized depth without a validity-mask channel."""
 
-    def __init__(self, input_shape: tuple[int, ...], output_dim: int = 128, use_mixed_precision: bool = False) -> None:
+    def __init__(
+        self,
+        input_shape: tuple[int, ...],
+        output_dim: int = 128,
+        use_mixed_precision: bool = False,
+        strides: tuple[int, int, int] = (2, 2, 2),
+    ) -> None:
         super().__init__()
         if len(input_shape) != 3 or input_shape[-1] != 1 or min(input_shape) < 1:
             raise ValueError(f"DepthEncoder expects [H, W, 1], received {input_shape}.")
+        if len(strides) != 3 or any(stride < 1 for stride in strides):
+            raise ValueError("DepthEncoder requires three positive convolution strides.")
         self.output_dim = output_dim
         self.use_mixed_precision = use_mixed_precision
+        downsample = math.prod(strides)
         self.cnn = nn.Sequential(
-            nn.Conv2d(1, 16, kernel_size=5, stride=2, padding=2),
+            nn.Conv2d(1, 16, kernel_size=5, stride=strides[0], padding=2),
             nn.ELU(),
-            nn.Conv2d(16, 32, kernel_size=5, stride=2, padding=2),
+            nn.Conv2d(16, 32, kernel_size=5, stride=strides[1], padding=2),
             nn.ELU(),
-            nn.Conv2d(32, 64, kernel_size=3, stride=2, padding=1),
+            nn.Conv2d(32, 64, kernel_size=3, stride=strides[2], padding=1),
             nn.ELU(),
-            SpatialSoftmax2d(64, math.ceil(input_shape[0] / 8), math.ceil(input_shape[1] / 8)),
+            SpatialSoftmax2d(64, math.ceil(input_shape[0] / downsample), math.ceil(input_shape[1] / downsample)),
             nn.Linear(128, output_dim),
             nn.ELU(),
         )
@@ -222,10 +231,6 @@ class DepthEncoder(nn.Module):
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 return self.cnn(image.permute(0, 3, 1, 2)).float()
         return self.cnn(image.permute(0, 3, 1, 2))
-
-
-POLICY_BRANCH = "shared_decoder_branch"
-"""Training-only observation of shape ``[N, 1]``: zero selects vision, one selects state."""
 
 
 class SharedDecoderActor(SimBaModel):
@@ -330,15 +335,21 @@ class SharedDecoderActor(SimBaModel):
         return _SharedDecoderVisualOnnx(self, verbose)
 
 
-class SharedDecoderCritic(SimBaModel):
+class SharedDecoderCritic(SuccessCritic):
     """Predict each behavior branch's return from privileged observations."""
 
     def __init__(
-        self, obs: TensorDict, obs_groups: dict[str, list[str]], obs_set: str, output_dim: int, **kwargs
+        self,
+        obs: TensorDict,
+        obs_groups: dict[str, list[str]],
+        obs_set: str,
+        output_dim: int,
+        predict_success: bool = False,
+        **kwargs,
     ) -> None:
         if output_dim != 1:
             raise ValueError("SharedDecoderCritic returns one selected value per environment.")
-        super().__init__(obs, obs_groups, obs_set, 2, **kwargs)
+        super().__init__(obs, obs_groups, obs_set, 2, predict_success=predict_success, **kwargs)
 
     def forward(
         self,
@@ -352,6 +363,8 @@ class SharedDecoderCritic(SimBaModel):
         values = super().forward(obs, hidden_state=hidden_state)
         if POLICY_BRANCH not in obs.keys():
             return values[..., :1]
+        if self.predict_success:
+            self.success_logits = self.success_logits.gather(-1, obs[POLICY_BRANCH].long())
         return values.gather(-1, obs[POLICY_BRANCH].long())
 
 

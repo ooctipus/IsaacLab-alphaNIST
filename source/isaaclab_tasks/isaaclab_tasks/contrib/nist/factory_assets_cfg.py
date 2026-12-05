@@ -5,6 +5,7 @@
 
 from pathlib import Path
 
+from isaaclab_newton.sim.schemas import NewtonSDFCollisionCfg
 from isaaclab_newton.sim.spawners.materials import NewtonMaterialCfg
 
 import isaaclab.sim as sim_utils
@@ -123,6 +124,7 @@ NISTBOARD_CFG = RigidObjectCfg(
     spawn=sim_utils.UsdFileCfg(
         usd_path=str(Path(__file__).parent / "assets/NIST/Taskboard/nistboard_real2sim.usda"),
         rigid_props=sim_utils.RigidBodyPropertiesCfg(kinematic_enabled=True),
+        mesh_collision_props={"/collisions/plate": [NewtonSDFCollisionCfg(sdf_max_resolution=1024)]},
         scale=(1.0, 1.0, 1.0),
         physics_material=ASSEMBLY_CONTACT_MATERIAL_CFG,
         make_uninstanceable=True,

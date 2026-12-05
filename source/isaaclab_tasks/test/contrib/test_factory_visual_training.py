@@ -1250,7 +1250,12 @@ def test_spatial_softmax_preserves_image_coordinate_convention():
 @pytest.mark.parametrize("device", test_devices())
 def test_registered_depth_actor_uses_both_views_without_privileged_inputs(device):
     env, runner = resolve_task_config(
-        "IsaacContrib-Factory-Variant-Depth-Franka", "rsl_rl_cfg_entry_point", overrides=[]
+        "IsaacContrib-Factory-Variant-Depth-Franka",
+        "rsl_rl_cfg_entry_point",
+        overrides=[
+            "agent.actor.encoder_cfg.wrist_depth_1.strides=[4,2,1]",
+            "agent.actor.encoder_cfg.wrist_depth_2.strides=[4,2,2]",
+        ],
     )
     assert type(env).__name__ == "FrankaFactoryDepthEnvCfg"
     assert not env.compute_final_obs
@@ -1273,7 +1278,7 @@ def test_registered_depth_actor_uses_both_views_without_privileged_inputs(device
     observations = TensorDict(
         {
             "proprio": torch.randn(2, 85),
-            "wrist_depth_1": torch.rand(2, 128, 128, 1),
+            "wrist_depth_1": torch.rand(2, 129, 127, 1),
             "wrist_depth_2": torch.rand(2, 128, 128, 1),
         },
         batch_size=[2],
@@ -1713,3 +1718,97 @@ def test_two_rank_update_matches_joint_batch_with_missing_local_and_global_branc
                     torch.testing.assert_close(rank["final"][key][field], value, rtol=2e-4, atol=2e-6)
             for key in ("value", "surrogate", "entropy", "latent_alignment", "visual_kl", "state_kl"):
                 assert rank["metrics"][key] == pytest.approx(expected[key], rel=1e-4, abs=2e-6)
+
+
+@pytest.mark.kitless
+@pytest.mark.parametrize("mode", ["state", "schedule", "sgs"])
+def test_finite_success_head_targets_and_fixed_bank_predictions(mode):
+    """Failure/timeout end the return at zero, success at one; reset inputs never follow trajectories."""
+    from isaaclab_tasks.contrib.nist.config.agents.rsl_rl_ppo_cfg import FactoryVariantPPORunnerCfg
+    from isaaclab_tasks.contrib.nist.config.agents.success_ppo import SUCCESS_TARGET, TIME_REMAINING, SuccessPPO
+    from isaaclab_tasks.contrib.nist.utils.sampling import SamplerCfg, UniformSamplingStrategyCfg
+    from isaaclab_tasks.contrib.nist.utils.variant_event_combinators import variant_reset_accumulator
+    from isaaclab_tasks.utils.success_monitor import SuccessMonitorCfg
+
+    torch.manual_seed(42)
+    env = SimpleNamespace(
+        num_envs=6,
+        num_actions=8,
+        device="cpu",
+        max_episode_length=625,
+        episode_length_buf=torch.zeros(6, dtype=torch.long),
+        cfg=SimpleNamespace(is_finite_horizon=True),
+        scene=SimpleNamespace(_articulations={}, _rigid_objects={}),
+    )
+    env.unwrapped = env
+    bank = variant_reset_accumulator(
+        SimpleNamespace(
+            params={
+                "acceptance_conditions": {},
+                "reset_assets": [],
+                "state_table_size": 6,
+                "sampling": SamplerCfg(strategies=[UniformSamplingStrategyCfg()]),
+                "success_monitor_cfg": SuccessMonitorCfg(),
+            }
+        ),
+        env,
+    )
+    bank.precollecting_phase = False
+    bank.state_cell_indices.zero_()
+    bank.sampled_slots.copy_(torch.arange(6))
+    env.event_manager = SimpleNamespace(get_term_cfg=lambda _: SimpleNamespace(func=bank))
+    runner = (
+        resolve_presets(FactoryVariantPPORunnerCfg(), selected=("success_sampling",))
+        if mode == "state"
+        else resolve_presets(FactorySharedDecoderPPORunnerCfg())
+    )
+    runner.init_at_random_ep_len = False
+    runner.num_steps_per_env = 3
+    runner.critic.hidden_dim = 16
+    runner.critic.num_blocks = 0
+    cfg = runner.to_dict()
+    cfg["algorithm"].update(
+        gamma=1.0, prediction_std_weight=0.5, num_learning_epochs=1, num_mini_batches=1, schedule="fixed"
+    )
+    cfg["multi_gpu"] = None
+    if mode != "state":
+        cfg["critic"]["predict_success"] = True
+        cfg["algorithm"]["branch_sampling"] = mode
+    obs = _observations_shared_decoder()
+    algorithm_class = SuccessPPO if mode == "state" else SharedDecoderPPO
+    algorithm = algorithm_class.construct_algorithm(obs, env, cfg, "cpu")
+    with torch.no_grad():
+        algorithm.critic.mlp[-1].weight.zero_()
+        algorithm.critic.mlp[-1].bias.zero_()
+    # Use both controller heads, with deterministic 0.5 bootstrap predictions.
+    if mode != "state":
+        bank.sampled_modes.copy_(torch.tensor([0, 1, 0, 1, 0, 1]))
+    with torch.inference_mode():
+        for step in range(3):
+            algorithm.act(obs)
+            if step == 0:
+                cached = algorithm.reset_observations.clone()
+            env.episode_length_buf.add_(1)
+            # env 0 succeeds, env 1 fails early, env 2 times out. Other episodes continue.
+            done = torch.tensor([True, True, True, False, False, False]) if step == 1 else torch.zeros(6).bool()
+            env.episode_length_buf[done] = 0
+            obs = _observations_shared_decoder(6, step + 1)
+            algorithm.process_env_step(
+                obs, torch.zeros(6), done, {"successes": torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])}
+            )
+        algorithm.compute_returns(obs)
+    targets = algorithm.storage.observations[SUCCESS_TARGET].squeeze(-1)
+    torch.testing.assert_close(targets[:2, :3], torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]))
+    torch.testing.assert_close(targets[:, 3:], torch.full((3, 3), 0.5))
+    torch.testing.assert_close(targets[2, :3], torch.full((3,), 0.5))
+    for group in cached.keys():
+        torch.testing.assert_close(algorithm.reset_observations[group], cached[group])
+    assert torch.all(cached[TIME_REMAINING] == 1)
+    weights = algorithm.critic.mlp[-1].weight.detach().clone()
+    result = algorithm.update()
+    assert result["success_prediction"] > 0 and result["reset_prediction_coverage"] == 1
+    assert not torch.equal(weights, algorithm.critic.mlp[-1].weight)
+    assert torch.all(bank.prediction_count == 1)
+    if mode == "sgs":
+        assert result["state_loss_weight"] == 1
+        assert "state_rollout_probability" not in result

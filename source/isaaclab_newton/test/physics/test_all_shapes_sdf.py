@@ -14,6 +14,10 @@ from isaaclab_newton.physics import NewtonCollisionPipelineCfg
 from isaaclab_newton.physics.newton_builder import _configure_sdf_all_shapes, _validate_sdf_all_shapes
 from newton import GeoType, Mesh, ModelBuilder
 
+from isaaclab.test.utils import DeviceScope, test_devices
+
+pytestmark = pytest.mark.kitless
+
 
 def _make_concave_l_prism() -> Mesh:
     """Create a concave mesh whose convex hull differs from its source geometry."""
@@ -102,20 +106,29 @@ def test_all_shapes_sdf_preserves_an_infinite_analytic_plane():
     assert builder.shape_sdf_max_resolution[plane] is None
 
 
-def test_all_shapes_sdf_finalization_provisions_texture_and_edges():
-    """Finalized strict SDF colliders have both texture data and mesh edges required by routing."""
+@pytest.mark.parametrize("device", test_devices(DeviceScope.DEFAULT_CUDA))
+def test_all_shapes_sdf_finalization_provisions_texture_and_edges(device):
+    """Every collider gets an SDF, preserving the resolution requested by individual assets."""
     builder = ModelBuilder()
     builder.add_shape_box(body=-1, hx=0.5, hy=0.75, hz=1.0, label="box")
     builder.add_shape_sphere(body=-1, radius=0.5, label="sphere")
+    for label, cfg in (
+        ("resolution", ModelBuilder.ShapeConfig(sdf_max_resolution=64)),
+        ("voxel-size", ModelBuilder.ShapeConfig(sdf_target_voxel_size=0.02)),
+    ):
+        builder.add_shape_box(body=-1, hx=0.5, hy=0.75, hz=1.0, cfg=cfg, label=label)
     sdf_shapes = _configure_sdf_all_shapes(builder, _sdf_cfg())
 
-    model = builder.finalize(device="cuda:0")
+    model = builder.finalize(device=device)
 
     _validate_sdf_all_shapes(model, sdf_shapes)
     sdf_indices = model._shape_sdf_index.numpy()[list(sdf_shapes)]
     edge_counts = model._shape_edge_range.numpy()[list(sdf_shapes), 1]
     assert np.all(sdf_indices >= 0)
     assert np.all(edge_counts > 0)
+    voxels = model._texture_sdf_data.numpy()[sdf_indices]["voxel_size"]
+    assert voxels[2].max() < 0.6 * voxels[0].max()
+    assert voxels[3].max() <= 0.021
 
 
 def test_all_shapes_sdf_config_is_not_forwarded_to_collision_pipeline():

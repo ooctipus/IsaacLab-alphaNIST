@@ -267,8 +267,13 @@ def _configure_sdf_all_shapes(
             cfg.sdf_narrow_band_inner,
             cfg.sdf_narrow_band_outer,
         )
-        builder.shape_sdf_target_voxel_size[shape_index] = target_voxel_size
-        builder.shape_sdf_max_resolution[shape_index] = max_resolution
+        # Global provisioning fills missing resolution; an asset owns its explicit precision.
+        if (
+            builder.shape_sdf_target_voxel_size[shape_index] is None
+            and builder.shape_sdf_max_resolution[shape_index] is None
+        ):
+            builder.shape_sdf_target_voxel_size[shape_index] = target_voxel_size
+            builder.shape_sdf_max_resolution[shape_index] = max_resolution
         builder.shape_force_sdf[shape_index] = False
         builder.shape_sdf_texture_format[shape_index] = cfg.sdf_texture_format
         builder.shape_sdf_padding[shape_index] = cfg.sdf_padding

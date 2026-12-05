@@ -32,8 +32,19 @@ class FactoryPpoAlgorithmCfg:
 
 
 @configclass
+class FactorySuccessPpoAlgorithmCfg(FactoryPpoAlgorithmCfg):
+    """Undiscounted finite-horizon PPO with empirical SGS and success-prediction variation."""
+
+    class_name: str = "isaaclab_tasks.contrib.nist.config.agents.success_ppo:SuccessPPO"
+    gamma: float = 1.0
+    prediction_std_weight: float = 0.5
+    prediction_history_length: int = 20
+
+
+@configclass
 class PpoAlgorithmCfg(PresetCfg):
     actor_critic = FactoryPpoAlgorithmCfg()
+    success_sampling = FactorySuccessPpoAlgorithmCfg()
     default = actor_critic
 
 
@@ -93,6 +104,10 @@ class FactoryVariantPPORunnerCfg(FactoryPPORunnerCfg):
         },
     )
     critic = SimBaModelCfg(
+        class_name=preset(
+            default="isaaclab_tasks.contrib.nist.config.agents.models:SimBaModel",
+            success_sampling="isaaclab_tasks.contrib.nist.config.agents.models:SuccessCritic",
+        ),
         obs_normalization=True,
         hidden_dim=256,
         num_blocks=2,

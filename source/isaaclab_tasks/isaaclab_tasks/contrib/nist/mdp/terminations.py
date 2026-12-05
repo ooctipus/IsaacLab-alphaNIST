@@ -188,11 +188,11 @@ def assembly_contact_force(
     threshold: float,
     sensor_cfg: SceneEntityCfg = SceneEntityCfg("assembly_contact"),
 ) -> torch.Tensor:
-    """Terminate when the held asset drives the fixed asset harder than the contact can take.
+    """Terminate when the held asset drives the fixed asset or board above the force threshold.
 
     Reads the filtered pair force rather than the net force on the held asset: the
     net force is dominated by the gripper holding it, which says nothing about the
-    thread. The threshold should sit below the load at which the contact settings
+    insertion. The threshold should sit below the load at which the contact settings
     in use let the held asset pass through -- screened with the nut/bolt tunneling
     example in Newton.
 

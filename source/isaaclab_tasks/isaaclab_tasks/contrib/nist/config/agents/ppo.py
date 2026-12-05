@@ -30,6 +30,7 @@ from rsl_rl.utils import resolve_callable, resolve_obs_groups, unpad_trajectorie
 from tensordict import TensorDict
 
 from .storage import RecurrentRolloutStorage
+from .success_ppo import SUCCESS_TARGET, SuccessPPO
 from .visual_models import POLICY_BRANCH, SharedDecoderActor, SharedDecoderCritic
 
 
@@ -183,7 +184,7 @@ STATE_LATENT_TARGET = "shared_decoder_target"
 """Training-only observation: detached state embedding captured by the behavior policy."""
 
 
-class SharedDecoderPPO(PPO):
+class SharedDecoderPPO(SuccessPPO):
     """Train both paths on their own trajectories, with optional visual alignment.
 
     Routing and frozen rollout-time state targets are stored as training-only
@@ -202,6 +203,7 @@ class SharedDecoderPPO(PPO):
         alignment_coef: float = 0.1,
         alignment_decay: bool = True,
         state_rollout_prob_floor: float | None = None,
+        branch_sampling: str = "schedule",
         **kwargs,
     ) -> None:
         """Configure episode mixing and cosine decay to visual-only PPO.
@@ -225,6 +227,9 @@ class SharedDecoderPPO(PPO):
         if not 0 <= schedule_start < schedule_end or not math.isfinite(alignment_coef) or alignment_coef < 0:
             raise ValueError("Invalid schedule bounds or negative alignment coefficient.")
         super().__init__(*args, **kwargs)
+        if branch_sampling not in ("schedule", "sgs") or (branch_sampling == "sgs" and not self.prediction_std_weight):
+            raise ValueError("Branch sampling must be schedule, or sgs with success prediction enabled.")
+        self.branch_sampling = branch_sampling
         if self.actor.is_recurrent or self.critic.is_recurrent or self.rnd or self.symmetry:
             raise ValueError("SharedDecoderPPO supports feed-forward models without RND or symmetry augmentation.")
         if not isinstance(self.actor, SharedDecoderActor) or not isinstance(self.critic, SharedDecoderCritic):
@@ -259,7 +264,10 @@ class SharedDecoderPPO(PPO):
     def act(self, obs: TensorDict) -> torch.Tensor:
         """Sample from the selected path and retain its actual behavior likelihood."""
         if self._state_episode_mask is None:
-            self._state_episode_mask = torch.rand(obs.batch_size[0], device=self.device) < self.state_rollout_prob
+            if self.reset_sampler is not None:
+                self._state_episode_mask = self.reset_sampler.sampled_modes.bool().clone()
+            else:
+                self._state_episode_mask = torch.rand(obs.batch_size[0], device=self.device) < self.state_rollout_prob
         routed_obs = self._with_branch(obs)
         actions = super().act(routed_obs)
         # Rollout parameters and normalization are fixed, giving a stable target for all PPO epochs.
@@ -276,8 +284,11 @@ class SharedDecoderPPO(PPO):
             self._episode_counts[branch, 1] += (selected * successes).sum()
             self._episode_counts[branch, 2] += (self._state_episode_mask == bool(branch)).sum()
         super().process_env_step(obs, rewards, dones, extras)
-        sampled = torch.rand(finished.shape, device=self.device) < self.state_rollout_prob
-        self._state_episode_mask = torch.where(finished, sampled, self._state_episode_mask)
+        if self.reset_sampler is not None:
+            self._state_episode_mask = self.reset_sampler.sampled_modes.bool().clone()
+        else:
+            sampled = torch.rand(finished.shape, device=self.device) < self.state_rollout_prob
+            self._state_episode_mask = torch.where(finished, sampled, self._state_episode_mask)
 
     def compute_returns(self, obs: TensorDict) -> None:
         """Compute GAE along each generating policy's trajectories and normalize by path."""
@@ -294,9 +305,11 @@ class SharedDecoderPPO(PPO):
 
     def update(self) -> dict[str, float]:
         """Optimize branch-balanced PPO and optional one-way latent alignment."""
-        metrics = torch.zeros(9, device=self.device)
+        metrics = torch.zeros(10, device=self.device)
         alignment_weight = self.alignment_coef * (self.schedule_weight if self.alignment_decay else 1.0)
-        state_weight = self.state_rollout_prob / max(self.state_rollout_prob_initial, 1e-8)
+        state_weight = 1.0
+        if self.branch_sampling == "schedule":
+            state_weight = self.state_rollout_prob / max(self.state_rollout_prob_initial, 1e-8)
         branch_weights = torch.tensor([1.0, state_weight], device=self.device)
         generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
         for batch in generator:
@@ -336,6 +349,13 @@ class SharedDecoderPPO(PPO):
             entropy_loss = (weights * entropy_by_branch).sum()
             alignment = (self._raw_actor.visual_latent - obs[STATE_LATENT_TARGET]).square().mean()
             loss = policy_loss + self.value_loss_coef * value_loss - self.entropy_coef * entropy_loss
+            success_loss = loss.new_zeros(())
+            if self.prediction_std_weight:
+                errors = torch.nn.functional.binary_cross_entropy_with_logits(
+                    self._raw_critic.success_logits, obs[SUCCESS_TARGET], reduction="none"
+                )
+                success_loss = (weights * self._branch_losses(errors, branch, counts)).sum()
+                loss = loss + success_loss
             if alignment_weight:
                 loss = loss + alignment_weight * alignment
 
@@ -357,6 +377,7 @@ class SharedDecoderPPO(PPO):
                     surrogate_by_branch[0].detach(),
                     surrogate_by_branch[1].detach(),
                     (ratio.detach() - 1).abs().gt(self.clip_param).float().mean(),
+                    success_loss.detach(),
                 )
             )
 
@@ -376,6 +397,7 @@ class SharedDecoderPPO(PPO):
             "visual_surrogate",
             "state_surrogate",
             "clip_fraction",
+            "success_prediction",
         ]
         result = dict(zip(names, metrics.tolist(), strict=True))
         for branch, name in enumerate(("visual", "state")):
@@ -383,13 +405,17 @@ class SharedDecoderPPO(PPO):
             if counts[branch, 0] > 0:
                 result[f"{name}_success_rate"] = (counts[branch, 1] / counts[branch, 0]).item()
         result["state_rollout_fraction"] = (counts[1, 2] / counts[:, 2].sum().clamp_min(1)).item()
-        result["state_rollout_probability"] = self.state_rollout_prob
+        if self.branch_sampling == "schedule":
+            result["state_rollout_probability"] = self.state_rollout_prob
         result["alignment_weight"] = alignment_weight
         result["state_loss_weight"] = state_weight
         commit_normalization((self.actor, self.critic), self.is_multi_gpu)
         self.storage.clear()
         self._episode_counts.zero_()
         self.schedule_updates += 1
+        if self.reset_sampler is not None and self.branch_sampling == "schedule":
+            self.reset_sampler.state_probability = self.state_rollout_prob
+        result.update(self.refresh_reset_predictions())
         return result
 
     def save(self) -> dict:
@@ -416,7 +442,13 @@ class SharedDecoderPPO(PPO):
         obs = obs.copy()
         obs[POLICY_BRANCH] = torch.zeros(env.num_envs, 1, dtype=torch.bool, device=device)
         obs[STATE_LATENT_TARGET] = torch.zeros(env.num_envs, cfg["actor"]["latent_dim"], device=device)
-        return PPO.construct_algorithm(obs, env, cfg, device)
+        algorithm = SuccessPPO.construct_algorithm(obs, env, cfg, device)
+        if algorithm.reset_sampler is not None:
+            probability = algorithm.state_rollout_prob if algorithm.branch_sampling == "schedule" else 0.5
+            if algorithm.branch_sampling == "schedule":
+                algorithm.reset_sampler.state_probability = probability
+            algorithm.reset_sampler.sampled_modes.copy_((torch.rand(env.num_envs, device=device) < probability).long())
+        return algorithm
 
     def _with_branch(self, obs: TensorDict) -> TensorDict:
         routed = obs.copy()
