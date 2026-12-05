@@ -737,7 +737,7 @@ def test_foveated_board_center_accounts_for_authored_rotation() -> None:
     [
         ("cpu", "GaussianDistribution"),
         ("cuda", "GaussianDistribution"),
-        ("cuda", "HeteroscedasticGaussianDistribution"),
+        ("cuda", "foveated"),
     ],
 )
 def test_recurrent_oracle_ppo_supervises_only_gaze_with_aligned_reset_labels(device, distribution):
@@ -752,10 +752,17 @@ def test_recurrent_oracle_ppo_supervises_only_gaze_with_aligned_reset_labels(dev
     torch.manual_seed(19)
     obs = _observations(4).to(device)
     obs["oracle"] = torch.tensor([[0.7, -0.3, 1.0]], device=device).expand(4, -1).clone()
+    distribution_cfg = {"class_name": distribution, "init_std": 0.3}
+    if distribution == "foveated":
+        from isaaclab_tasks.contrib.nist.config.agents.rsl_rl_visual_cfg import FactoryFoveatedOraclePPORunnerCfg
+
+        cfg = resolve_presets(FactoryFoveatedOraclePPORunnerCfg())
+        distribution_cfg = cfg.actor.distribution_cfg.to_dict()
+        distribution_cfg.update(init_std=0.3, std_range=(0.5, 2.0))
     actor = _model(
         obs,
         use_mixed_precision=True,
-        distribution_cfg={"class_name": distribution, "init_std": 0.3},
+        distribution_cfg=distribution_cfg,
     ).to(device)
     critic = MLPModel(obs, {"critic": ["proprio"]}, "critic", 1, hidden_dims=[16]).to(device)
     storage = RolloutStorage("rl", 4, 8, obs, [8], device)
@@ -777,6 +784,10 @@ def test_recurrent_oracle_ppo_supervises_only_gaze_with_aligned_reset_labels(dev
             assert actor.output_mean.dtype == torch.float32
             assert actor.output_std.dtype == torch.float32
             assert actor.output_entropy.dtype == torch.float32
+            if distribution == "foveated":
+                # Motor exploration must not impose its floor on the supervised camera.
+                torch.testing.assert_close(actor.output_std[..., :-2], torch.full((4, 6), 0.5, device=device))
+                torch.testing.assert_close(actor.output_std[..., -2:], torch.full((4, 2), 0.3, device=device))
             dones = torch.tensor([step == 1, step == 3, step == 5, False], device=device)
             obs = _observations(4).to(device)
             obs["oracle"] = torch.tensor([[0.7, -0.3, 1.0]], device=device).expand(4, -1).clone()
@@ -793,6 +804,9 @@ def test_recurrent_oracle_ppo_supervises_only_gaze_with_aligned_reset_labels(dev
     head = f"mlp.{head_index}.weight"
     torch.testing.assert_close(before[head][:6], after[head][:6], rtol=0, atol=0)
     assert not torch.equal(before[head][6:8], after[head][6:8])
+    if distribution == "foveated":
+        torch.testing.assert_close(before[head][8:14], after[head][8:14], rtol=0, atol=0)
+        assert not torch.equal(before[head][14:], after[head][14:])
     for name in ("fusion.cls", "fusion.spatial_projection.weight", "rnn.rnn.weight_hh_l0"):
         assert not torch.equal(before[name], after[name])
     assert all(p.grad is None or torch.isfinite(p.grad).all() for p in actor.parameters())
@@ -1090,7 +1104,7 @@ def test_camera_training_presets_preserve_registered_recipes(variant, historical
             overrides=[f"presets={variant}{appearance},scalar_std"],
         )
         assert scalar_env.to_dict() == env.to_dict()
-        assert agent.actor.distribution_cfg.class_name == "HeteroscedasticGaussianDistribution"
+        assert resolve_callable(agent.actor.distribution_cfg.class_name)(10).input_dim == [2, 10]
         assert agent.actor.distribution_cfg.init_std == 1.0
         assert agent.actor.distribution_cfg.std_type == "log"
         assert agent.actor.distribution_cfg.std_range == (0.05, 2.0)

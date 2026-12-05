@@ -97,6 +97,10 @@ class FactoryFoveatedOraclePPORunnerCfg(FactoryVisualPPORunnerCfg):
     experiment_name = "nist_foveated_oracle_ppo"
     algorithm = NistOraclePpoAlgorithmCfg()
 
+    def __post_init__(self) -> None:
+        for cfg in (self.actor.distribution_cfg.default, self.actor.distribution_cfg.state_dependent_std):
+            cfg.class_name = "isaaclab_tasks.contrib.nist.config.agents.visual_models:FoveatedGaussianDistribution"
+
 
 @configclass
 class FactoryUniformScenePPORunnerCfg(FactoryVisualPPORunnerCfg):

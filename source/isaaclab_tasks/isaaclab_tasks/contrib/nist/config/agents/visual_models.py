@@ -15,11 +15,26 @@ import torch
 from isaaceye.learning.fusion import FusionLayer
 from rsl_rl.models import RNNModel
 from rsl_rl.modules import RNN, HiddenState
+from rsl_rl.modules.distribution import HeteroscedasticGaussianDistribution
 from rsl_rl.utils import unpad_trajectories
 from tensordict import TensorDict
 from torch import nn
+from torch.distributions import Normal
 
 from isaaclab_tasks.contrib.nist.config.agents.models import SimBaModel, SimBaNetwork
+
+
+class FoveatedGaussianDistribution(HeteroscedasticGaussianDistribution):
+    """Keep motor exploration bounds while allowing supervised gaze noise down to 1e-4."""
+
+    def update(self, mlp_output: torch.Tensor) -> None:
+        mean, scale = mlp_output.unbind(dim=-2)
+        bounds = self.log_std_range if self.std_type == "log" else self.std_range
+        gaze_floor = math.log(1e-4) if self.std_type == "log" else 1e-4
+        std = torch.cat((scale[..., :-2].clamp(*bounds), scale[..., -2:].clamp(gaze_floor, bounds[1])), dim=-1)
+        if self.std_type == "log":
+            std = std.exp()
+        self._distribution = Normal(mean, std)
 
 
 class VisionFusion(nn.Module):
